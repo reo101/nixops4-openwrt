@@ -2,9 +2,10 @@
 
 A NixOps4 resource provider for declaratively managing OpenWrt over SSH.
 
-The initial `uci_section` resource manages one **named** UCI section. It compares
-scalar options and lists semantically through `ubus`; file formatting and option
-order do not matter.
+The preferred `uci_config` resource manages multiple **named** sections in one
+UCI config with one remote read and one commit. `uci_section` remains available
+for compatibility. Both compare scalar options and lists semantically through
+`ubus`; file formatting and option order do not matter.
 
 ## Status
 
@@ -16,6 +17,8 @@ order do not matter.
   general drift detection is not implemented yet.
 - Declared options/lists are authoritative. Undeclared non-metadata options are
   deleted.
+- `uci_config` leaves undeclared sections untouched, including anonymous
+  sections, while reconciling all declared named sections in one transaction.
 - Anonymous UCI sections are intentionally unsupported for now; they need a
   persistent resource-to-UCI identity instead of fragile `@type[index]`
   addressing.
