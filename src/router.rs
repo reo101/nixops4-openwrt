@@ -27,6 +27,10 @@ pub(crate) struct Input {
     configs: Vec<Config>,
     #[serde(default)]
     secret_file: Option<String>,
+    /// Optional flake path — when set, the decrypted document is called with
+    /// the full flake outputs, so `{ lib, ... }:` destructuring works.
+    #[serde(default)]
+    secret_flake: Option<String>,
     #[serde(default)]
     secret_identity_files: Vec<String>,
     #[serde(default = "default_rollback_timeout")]
@@ -149,7 +153,11 @@ pub(crate) fn reconcile(input: Input) -> Result<SectionOutput> {
 fn merge_configs(input: &Input) -> Result<Vec<Config>> {
     let mut merged = index_configs(&input.configs, "public")?;
     if let Some(path) = &input.secret_file {
-        let secret = decrypt_secret(path, &input.secret_identity_files)?;
+        let secret = decrypt_secret(
+            path,
+            &input.secret_identity_files,
+            input.secret_flake.as_deref(),
+        )?;
         let secret_configs = index_configs(&secret.configs, "secret")?;
         for (config_name, secret_config) in secret_configs {
             let destination = merged.entry(config_name.clone()).or_insert(Config {
@@ -209,10 +217,15 @@ fn index_configs(configs: &[Config], source: &str) -> Result<BTreeMap<String, Co
     Ok(result)
 }
 
-fn decrypt_secret(path: &str, identities: &[String]) -> Result<SecretDocument> {
+fn decrypt_secret(
+    path: &str,
+    identities: &[String],
+    flake: Option<&str>,
+) -> Result<SecretDocument> {
     // rage/plugin diagnostics (PIN required, device busy) never contain
     // plaintext; surface them or every failure is undebuggable.
     let mut last_error = String::new();
+    let mut decrypted = None;
     for attempt in 0..2 {
         if attempt > 0 {
             thread::sleep(Duration::from_secs(1));
@@ -227,12 +240,64 @@ fn decrypt_secret(path: &str, identities: &[String]) -> Result<SecretDocument> {
             .output()
             .context("running rage for runtime OpenWrt secrets")?;
         if output.status.success() {
-            return serde_json::from_slice(&output.stdout)
-                .context("parsing runtime OpenWrt secret JSON");
+            decrypted = Some(output.stdout);
+            break;
         }
         last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
     }
-    bail!("runtime secret decryption failed: {last_error}")
+    let decrypted = decrypted
+        .ok_or_else(|| anyhow::anyhow!("runtime secret decryption failed: {last_error}"))?;
+    match flake {
+        Some(flake_path) => {
+            let document = evaluate_nix_document(&decrypted, Some(flake_path))?;
+            serde_json::from_value(document).context("parsing runtime OpenWrt secret Nix")
+        }
+        None => serde_json::from_slice(&decrypted).context("parsing runtime OpenWrt secret JSON"),
+    }
+}
+
+/// Evaluates a decrypted Nix expression to JSON via `nix eval --file`, using
+/// a 0600 file under XDG_RUNTIME_DIR that is removed regardless of outcome.
+fn evaluate_nix_document(expression: &[u8], flake: Option<&str>) -> Result<Value> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("nixops4-openwrt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).context("creating private temp dir")?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let file = dir.join("secret.nix");
+    let result = (|| {
+        std::fs::write(&file, expression).context("writing decrypted Nix document")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        let mut cmd = Command::new("nix");
+        cmd.env("NIX_CONFIG", "experimental-features = nix-command flakes");
+        cmd.args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "eval",
+            "--json",
+            "--impure",
+        ]);
+        if let Some(f) = flake {
+            let expr = format!(r#"(import {}) (builtins.getFlake "{}")"#, file.display(), f);
+            cmd.args(["--expr", &expr]);
+        } else {
+            cmd.arg("--file").arg(&file);
+        }
+        let output = cmd
+            .output()
+            .context("running nix for runtime OpenWrt secrets")?;
+        if !output.status.success() {
+            bail!(
+                "nix eval failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        serde_json::from_slice(&output.stdout).context("parsing nix eval output")
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn build_plans(input: &Input, configs: &[Config]) -> Result<Vec<Plan>> {
@@ -771,11 +836,23 @@ mod tests {
                 sections: vec![section("main", Some("main"))],
             }],
             secret_file: None,
+            secret_flake: None,
             secret_identity_files: Vec::new(),
             rollback_timeout: 60,
         };
         let merged = merge_configs(&input).unwrap();
         assert_eq!(merged[0].sections[0].options["value"], "new");
+    }
+
+    #[test]
+    fn nix_document_evaluation_runs_with_flags() {
+        // The Nix build sandbox has no `nix` binary; only run where one exists.
+        if Command::new("nix").arg("--version").output().is_err() {
+            eprintln!("skipping: nix not available on PATH");
+            return;
+        }
+        let value = evaluate_nix_document(b"{ configs = []; }", None).unwrap();
+        assert_eq!(value["configs"].as_array().map(Vec::len), Some(0));
     }
 
     #[test]

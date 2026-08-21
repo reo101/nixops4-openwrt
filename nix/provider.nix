@@ -53,6 +53,11 @@ in
         identityFile = mkOption { type = types.nullOr types.str; default = null; };
         dryRun = mkOption { type = types.bool; default = true; };
         secretFile = mkOption { type = types.nullOr types.str; default = null; };
+        secretFlake = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Flake path — when set, the decrypted document is called with the full flake outputs.";
+        };
         secretIdentityFiles = mkOption { type = types.listOf types.str; default = [ ]; };
         rollbackTimeout = mkOption { type = types.ints.positive; default = 60; };
         configs = mkOption {

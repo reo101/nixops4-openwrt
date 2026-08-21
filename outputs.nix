@@ -103,6 +103,7 @@ inputs.flake-parts.lib.mkFlake { inherit inputs; } (
             wrapProgram $out/bin/nixops4-openwrt \
               --prefix PATH : "$out/bin:${lib.makeBinPath [
                 pkgs.age-plugin-yubikey
+                pkgs.nix
                 pkgs.openssh
                 pkgs.rage
               ]}"
