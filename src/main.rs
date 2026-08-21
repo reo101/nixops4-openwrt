@@ -9,6 +9,8 @@ use nixops4_resource::{framework::run_main, schema::v0};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
+mod router;
+
 #[derive(Default)]
 struct OpenWrtProvider;
 
@@ -156,6 +158,7 @@ fn reconcile_resource(
     match resource_type {
         "uci_section" => reconcile_section(parse_properties(properties, resource_type)?),
         "uci_config" => reconcile_config(parse_properties(properties, resource_type)?),
+        "uci_router" => router::reconcile(parse_properties(properties, resource_type)?),
         _ => bail!("unknown resource type {resource_type:?}"),
     }
 }

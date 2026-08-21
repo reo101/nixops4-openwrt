@@ -76,10 +76,36 @@ inputs.flake-parts.lib.mkFlake { inherit inputs; } (
             lockFile = ./Cargo.lock;
             outputHashes."nixops4-resource-0.1.0" = "sha256-EcKzUUAgB9C7IVLbLVOp1ADDx4m/ivUdB3D6S4Hvt3g=";
           };
-          nativeBuildInputs = [ pkgs.makeWrapper ];
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.pinentry-curses
+            pkgs.pinentry-qt
+          ];
           postInstall = ''
+            # age-plugin-yubikey spawns `pinentry` from PATH. Choose the
+            # backend by what the caller's environment can actually display:
+            # Qt when a graphical session is reachable, curses otherwise.
+            # This keeps prompts working whether the provider is launched
+            # from a terminal, a TUI, or a scrubbed spawn environment.
+            mkdir -p $out/bin
+            cat > $out/bin/pinentry <<'CHOOSER'
+            #!/bin/sh
+            if [ -n "$WAYLAND_DISPLAY" ] || [ -n "$DISPLAY" ]; then
+              exec @qt@/bin/pinentry-qt "$@"
+            else
+              exec @curses@/bin/pinentry-curses "$@"
+            fi
+            CHOOSER
+            substituteInPlace $out/bin/pinentry \
+              --replace @qt@ ${pkgs.pinentry-qt} \
+              --replace @curses@ ${pkgs.pinentry-curses}
+            chmod +x $out/bin/pinentry
             wrapProgram $out/bin/nixops4-openwrt \
-              --prefix PATH : ${lib.makeBinPath [ pkgs.openssh ]}
+              --prefix PATH : "$out/bin:${lib.makeBinPath [
+                pkgs.age-plugin-yubikey
+                pkgs.openssh
+                pkgs.rage
+              ]}"
           '';
         };
 

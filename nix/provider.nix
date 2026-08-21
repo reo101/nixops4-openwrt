@@ -43,6 +43,47 @@ in
       };
     };
 
+    uci_router = {
+      description = "Safely reconciles a whole OpenWrt router, with runtime-encrypted secrets and rollback.";
+      requireState = false;
+      inputs.options = {
+        host = mkOption { type = types.str; };
+        user = mkOption { type = types.str; default = "root"; };
+        port = mkOption { type = types.port; default = 22; };
+        identityFile = mkOption { type = types.nullOr types.str; default = null; };
+        dryRun = mkOption { type = types.bool; default = true; };
+        secretFile = mkOption { type = types.nullOr types.str; default = null; };
+        secretIdentityFiles = mkOption { type = types.listOf types.str; default = [ ]; };
+        rollbackTimeout = mkOption { type = types.ints.positive; default = 60; };
+        configs = mkOption {
+          type = types.listOf (types.submodule {
+            options = {
+              name = mkOption { type = types.str; };
+              sections = mkOption {
+                type = types.listOf (types.submodule {
+                  options = {
+                    id = mkOption { type = types.str; };
+                    sectionType = mkOption { type = types.str; };
+                    name = mkOption { type = types.nullOr types.str; default = null; };
+                    match = mkOption { type = types.attrsOf types.str; default = { }; };
+                    authoritative = mkOption { type = types.bool; default = true; };
+                    options = mkOption { type = types.attrsOf types.str; default = { }; };
+                    lists = mkOption { type = types.attrsOf (types.listOf types.str); default = { }; };
+                  };
+                });
+              };
+            };
+          });
+          default = [ ];
+        };
+      };
+      outputs.options = {
+        changed = mkOption { type = types.bool; };
+        applied = mkOption { type = types.bool; };
+        changes = mkOption { type = types.listOf types.str; };
+      };
+    };
+
     uci_config = {
       description = "Atomically manages named sections in one OpenWrt UCI config.";
       requireState = false;
