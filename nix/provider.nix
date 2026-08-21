@@ -1,0 +1,59 @@
+thisFlake@{ withSystem }:
+{
+  lib,
+  resourceProviderSystem,
+  ...
+}:
+let
+  inherit (lib) mkOption types;
+in
+{
+  name = "OpenWrt Provider";
+  description = "Manages OpenWrt UCI resources over SSH.";
+  sourceBaseUrl = "https://github.com/reo101/nixops4-openwrt";
+  sourceName = "nixops4-openwrt";
+  executable = thisFlake.withSystem resourceProviderSystem (
+    { config, ... }: "${config.packages.nixops4-openwrt}/bin/nixops4-openwrt"
+  );
+
+  resourceTypes.uci_section = {
+    description = "Declaratively manages one named OpenWrt UCI section.";
+    requireState = false;
+    inputs.options = {
+      host = mkOption { type = types.str; };
+      user = mkOption {
+        type = types.str;
+        default = "root";
+      };
+      port = mkOption {
+        type = types.port;
+        default = 22;
+      };
+      identityFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+      };
+      config = mkOption { type = types.str; };
+      sectionType = mkOption { type = types.str; };
+      name = mkOption { type = types.str; };
+      options = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+      };
+      lists = mkOption {
+        type = types.attrsOf (types.listOf types.str);
+        default = { };
+      };
+      dryRun = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Report semantic changes without writing them to OpenWrt.";
+      };
+    };
+    outputs.options = {
+      changed = mkOption { type = types.bool; };
+      applied = mkOption { type = types.bool; };
+      changes = mkOption { type = types.listOf types.str; };
+    };
+  };
+}

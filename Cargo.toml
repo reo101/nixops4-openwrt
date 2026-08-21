@@ -1,0 +1,16 @@
+[package]
+name = "nixops4-openwrt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NixOps4 resource provider for OpenWrt"
+
+[dependencies]
+anyhow = "1.0"
+nixops4-resource = { git = "https://github.com/nixops4/nixops4" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.45", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3.17"
