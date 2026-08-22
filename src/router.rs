@@ -585,11 +585,31 @@ fn create_session(input: &Input) -> Result<String> {
             quote_shell(&request.to_string())
         ),
     )?;
-    response
+    let session = response
         .get("ubus_rpc_session")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .context("session create response lacked an id")
+        .context("session create response lacked an id")?;
+
+    // Fresh sessions have zero ACLs — rpcd's UCI plugin checks
+    // rpc_session_access(sid, "uci", config, "write") per config.
+    // Grant wildcard read+write under the "uci" scope.
+    run_ssh_script(
+        input,
+        &format!(
+            "ubus call session grant {} >/dev/null",
+            quote_shell(
+                &serde_json::json!({
+                    "ubus_rpc_session": session,
+                    "scope": "uci",
+                    "objects": [["*", "read"], ["*", "write"]],
+                })
+                .to_string()
+            )
+        ),
+    )?;
+
+    Ok(session)
 }
 
 fn session_action(input: &Input, action: &str, session: &str) -> Result<()> {
