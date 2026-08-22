@@ -300,7 +300,7 @@ dependencies = [
 [[package]]
 name = "nixops4-resource"
 version = "0.1.0"
-source = "git+https://github.com/nixops4/nixops4#53d855472af18d85457f327fa9aeb268543ff74e"
+source = "git+https://github.com/nixops4/nixops4?rev=53d855472af18d85457f327fa9aeb268543ff74e#53d855472af18d85457f327fa9aeb268543ff74e"
 dependencies = [
  "anyhow",
  "chrono",

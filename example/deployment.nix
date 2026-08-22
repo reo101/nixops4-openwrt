@@ -1,38 +1,37 @@
 { providers, ... }:
 {
-  members.dhcp = {
-    type = providers.openwrt.uci_config;
+  members.router = {
+    type = providers.openwrt.uci_router;
     inputs = {
       host = "192.168.1.1";
-      config = "dhcp";
-      sections = [
+      dryRun = true;
+      rollbackTimeout = 60;
+      reloadServices = [ "dnsmasq" ];
+
+      secretFile = ./router-config.nix.age;
+      secretFlake = toString inputs.self.outPath;
+      secretIdentityFiles = [ /path/to/age-identity ];
+
+      configs = [
         {
-          sectionType = "dhcp";
-          name = "lan";
-          options = {
-            interface = "lan";
-            start = "100";
-            limit = "150";
-            leasetime = "12h";
-            dhcpv4 = "server";
-            dhcpv6 = "server";
-            ra = "server";
-          };
-          lists = {
-            ra_flags = [ "managed-config" "other-config" ];
-            dhcp_option = [ "6,192.168.1.1" ];
-          };
-        }
-        {
-          sectionType = "dhcp";
-          name = "wan";
-          options = {
-            interface = "wan";
-            ignore = "1";
-          };
+          name = "network";
+          sections = [
+            {
+              id = "lan_bridge";
+              sectionType = "device";
+              match.name = "br-lan";
+              authoritative = false;
+              lists.ports = [ "lan1" "lan2" "lan3" "lan4" ];
+            }
+            {
+              id = "lan";
+              sectionType = "interface";
+              name = "lan";
+              options.device = "br-lan";
+            }
+          ];
         }
       ];
-      dryRun = true;
     };
   };
 }

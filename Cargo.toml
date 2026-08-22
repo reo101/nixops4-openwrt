@@ -7,7 +7,7 @@ description = "NixOps4 resource provider for OpenWrt"
 
 [dependencies]
 anyhow = "1.0"
-nixops4-resource = { git = "https://github.com/nixops4/nixops4" }
+nixops4-resource = { git = "https://github.com/nixops4/nixops4", rev = "53d855472af18d85457f327fa9aeb268543ff74e" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "signal"] }

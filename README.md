@@ -1,29 +1,33 @@
 # nixops4-openwrt
 
-A NixOps4 resource provider for declaratively managing OpenWrt over SSH.
+A NixOps4 resource provider for declaratively managing whole OpenWrt routers
+over SSH.
 
-The preferred `uci_config` resource manages multiple **named** sections in one
-UCI config with one remote read and one commit. `uci_section` remains available
-for compatibility. Both compare scalar options and lists semantically through
-`ubus`; file formatting and option order do not matter.
+The `uci_router` resource reconciles an entire router in one transaction:
+public configuration from Nix merges with a runtime-decrypted secret document,
+anonymous sections are adopted via stable identity markers, and every apply is
+rollback-armed — the change is only confirmed after re-reading converged live
+state.
 
 ## Status
 
-- `dryRun` defaults to `true`: `nixops4 apply` reads the live router and reports
-  semantic changes without writing them.
-- `dryRun = false` applies the same plan, commits the UCI config, then reads it
-  back and verifies convergence.
+- `dryRun` defaults to `true`: `nixops4 apply` decrypts secrets, reads the live
+  router, and reports semantic changes without writing them.
+- `dryRun = false` stages all operations into one rpcd session, arms a
+  rollback window (`rollbackTimeout`, default 60s), then confirms only after
+  the re-read plan converges to empty.
 - The resource is stateless so every apply checks live state. NixOps4's own
   general drift detection is not implemented yet.
-- Declared options/lists are authoritative. Undeclared non-metadata options are
-  deleted.
-- `uci_config` leaves undeclared sections untouched, including anonymous
-  sections, while reconciling all declared named sections in one transaction.
-- Anonymous UCI sections are intentionally unsupported for now; they need a
-  persistent resource-to-UCI identity instead of fragile `@type[index]`
-  addressing.
-- Committing UCI does not reload services. Reload orchestration belongs in a
-  separate resource once section management is stable.
+- Sections with `authoritative = true` delete undeclared options; sections with
+  `authoritative = false` (inherited base sections like `dnsmasq`) keep them.
+- Anonymous sections are adopted via a `nixops4_id` UCI marker option or a
+  unique type/`match`; ambiguous matches are hard errors. Named adoption of
+  stock anonymous sections happens via `uci rename`.
+- Secrets never enter Nix evaluation: `secretFile` is age-encrypted, decrypted
+  by the provider at apply time (YubiKey-friendly), and optionally evaluated as
+  a Nix function receiving the full flake (`secretFlake`).
+- `reloadServices` restarts services (e.g. `dnsmasq`) after a confirmed apply;
+  restart failures surface but never undo committed config.
 
 ## Use
 
@@ -46,5 +50,5 @@ Add the flake and provider module, then declare resources:
 }
 ```
 
-See [`example/deployment.nix`](example/deployment.nix) for a named section with
-scalar and list options.
+See [`example/deployment.nix`](example/deployment.nix) for a whole-router
+resource with public sections and runtime secrets.
