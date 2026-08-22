@@ -471,7 +471,12 @@ fn serialize_properties<T: Serialize>(value: T) -> Result<v0::OutputProperties> 
 
 #[tokio::main]
 async fn main() {
-    run_main(OpenWrtProvider).await;
+    // Die immediately on Ctrl+C / SIGTERM instead of hanging while nixops4
+    // waits for a graceful shutdown we don't implement.
+    tokio::select! {
+        _ = run_main(OpenWrtProvider) => {},
+        _ = tokio::signal::ctrl_c() => std::process::exit(0),
+    }
 }
 
 #[cfg(test)]

@@ -631,7 +631,10 @@ fn run_ssh_json<T: DeserializeOwned>(input: &Input, command: &str) -> Result<T> 
         .output()
         .with_context(|| format!("connecting to OpenWrt host {}", input.host))?;
     if !output.status.success() {
-        bail!("OpenWrt command failed");
+        bail!(
+            "OpenWrt command failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     serde_json::from_slice(&output.stdout).context("parsing OpenWrt JSON response")
 }
@@ -651,7 +654,10 @@ fn run_ssh_script(input: &Input, script: &str) -> Result<()> {
         .write_all(script.as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        bail!("OpenWrt transaction failed");
+        bail!(
+            "OpenWrt transaction failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }
