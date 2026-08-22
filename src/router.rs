@@ -35,6 +35,10 @@ pub(crate) struct Input {
     secret_identity_files: Vec<String>,
     #[serde(default = "default_rollback_timeout")]
     rollback_timeout: u64,
+    /// Services restarted after a confirmed apply (e.g. dnsmasq for
+    /// DNS-visible changes). Failures surface but never undo the config.
+    #[serde(default)]
+    reload_services: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -141,6 +145,7 @@ pub(crate) fn reconcile(input: Input) -> Result<SectionOutput> {
         }
         session_action(&input, "confirm", &session).context("confirming OpenWrt apply")?;
         let _ = session_destroy(&input, &session);
+        reload_services(&input)?;
     }
 
     Ok(SectionOutput {
@@ -634,6 +639,22 @@ fn session_destroy(input: &Input, session: &str) -> Result<()> {
     )
 }
 
+/// Restarts declared services once the config change is confirmed. Runs
+/// outside the UCI session — a failing restart cannot be rolled back, so it
+/// surfaces as an error while the applied config stays.
+fn reload_services(input: &Input) -> Result<()> {
+    if input.reload_services.is_empty() {
+        return Ok(());
+    }
+    let script = input
+        .reload_services
+        .iter()
+        .map(|svc| format!("/etc/init.d/{svc} restart"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    run_ssh_script(input, &(script + "\n")).context("restarting OpenWrt services")
+}
+
 fn read_config(input: &Input, config: &str) -> Result<LiveConfig> {
     let request = serde_json::json!({ "config": config });
     run_ssh_json(
@@ -704,6 +725,9 @@ fn validate_input(input: &Input) -> Result<()> {
         bail!("rollbackTimeout must be at least 15 seconds");
     }
     let configs = index_configs(&input.configs, "public")?;
+    for svc in &input.reload_services {
+        validate_identifier("service name", svc)?;
+    }
     for config in configs.values() {
         validate_identifier("config", &config.name)?;
         for section in &config.sections {
@@ -865,6 +889,7 @@ mod tests {
             secret_flake: None,
             secret_identity_files: Vec::new(),
             rollback_timeout: 60,
+            reload_services: Vec::new(),
         };
         let merged = merge_configs(&input).unwrap();
         assert_eq!(merged[0].sections[0].options["value"], "new");
