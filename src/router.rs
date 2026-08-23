@@ -580,10 +580,18 @@ async fn apply_and_verify(
 /// Renders the exact remote script: lock header, one ubus call per staged
 /// operation, single rollback-armed apply. Pure — golden-tested.
 fn render_script(plans: &[Plan], session: &str, rollback_timeout: u64) -> String {
-    let mut commands = vec![
-        "exec 9>/tmp/nixops4-openwrt.lock".to_string(),
-        format!("flock -w {rollback_timeout} 9 || exit 1"),
-    ];
+    // OpenWrt's flock is BusyBox: no -w/-t timeout option. Poll -n against a
+    // shell-computed deadline instead.
+    let lock_header = format!(
+        "exec 9>/tmp/nixops4-openwrt.lock\n\
+         lock_deadline=$(( $(date +%s) + {rollback_timeout} ))\n\
+         until flock -n 9; do\n\
+           [ \"$(date +%s)\" -ge \"$lock_deadline\" ] && {{ \
+             echo 'another apply holds /tmp/nixops4-openwrt.lock' >&2; exit 1; }}\n\
+           sleep 1\n\
+         done"
+    );
+    let mut commands = vec![lock_header];
     for plan in plans {
         if let Some(source) = &plan.rename_from {
             let target = plan.create_name.as_deref().unwrap_or_default();
@@ -1096,7 +1104,11 @@ mod tests {
         let script = render_script(&[rename, set_delete], "sess42", 60);
         let expected = "\
 exec 9>/tmp/nixops4-openwrt.lock
-flock -w 60 9 || exit 1
+lock_deadline=$(( $(date +%s) + 60 ))
+until flock -n 9; do
+[ \"$(date +%s)\" -ge \"$lock_deadline\" ] && { echo 'another apply holds /tmp/nixops4-openwrt.lock' >&2; exit 1; }
+sleep 1
+done
 ubus call uci rename '{\"config\":\"dhcp\",\"name\":\"host_alpha\",\"section\":\"cfg123\",\"ubus_rpc_session\":\"sess42\"}' >/dev/null
 ubus call uci delete '{\"config\":\"dhcp\",\"options\":[\"cruft\"],\"section\":\"lan\",\"ubus_rpc_session\":\"sess42\"}' >/dev/null
 ubus call uci set '{\"config\":\"dhcp\",\"section\":\"lan\",\"ubus_rpc_session\":\"sess42\",\"values\":{\"limit\":\"150\"}}' >/dev/null
