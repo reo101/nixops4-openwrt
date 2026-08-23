@@ -51,6 +51,11 @@ in
                     name = mkOption { type = types.nullOr types.str; default = null; };
                     match = mkOption { type = types.attrsOf types.str; default = { }; };
                     authoritative = mkOption { type = types.bool; default = true; };
+                    weight = mkOption {
+                      type = types.int;
+                      default = 0;
+                      description = "Position for anonymous sections whose on-router order matters; equal weights keep declaration order.";
+                    };
                     options = mkOption { type = types.attrsOf types.str; default = { }; };
                     lists = mkOption { type = types.attrsOf (types.listOf types.str); default = { }; };
                   };
