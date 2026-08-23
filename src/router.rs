@@ -316,6 +316,10 @@ async fn evaluate_nix_document(expression: &[u8], flake: Option<&str>) -> Result
         let nix_bin =
             std::env::var("NIXOPS4_NIX_BIN").unwrap_or_else(|_| "nix".to_string());
         let mut cmd = Command::new(nix_bin);
+        // `nix develop` exports a NIX_CONFIG that may name features our pinned
+        // nix does not know (e.g. pipe-operators); its parse failure would
+        // disable even CLI-granted features. Flags below are authoritative.
+        cmd.env_remove("NIX_CONFIG");
         cmd.args([
             "--extra-experimental-features",
             "nix-command flakes",
