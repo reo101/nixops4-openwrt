@@ -55,6 +55,10 @@ pub struct Input {
     /// DNS-visible changes). Failures surface but never undo the config.
     #[serde(default)]
     reload_services: Vec<String>,
+    /// Delete sections previously stamped with our `nixops4_id` marker whose
+    /// id is no longer declared. Stock/unmarked sections are never touched.
+    #[serde(default)]
+    prune_orphans: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -106,6 +110,8 @@ pub(crate) struct Plan {
     target: Option<String>,
     create_name: Option<String>,
     rename_from: Option<String>,
+    /// Whole-section removal (pruned orphan); skips deletes/values.
+    remove_section: bool,
     deletes: Vec<String>,
     values: BTreeMap<String, Value>,
 }
@@ -128,6 +134,13 @@ impl Plan {
                 |name| format!("{}.{}", self.config, name),
             );
         let mut changes = Vec::new();
+        if self.remove_section {
+            changes.push(format!(
+                "remove {label} (orphan nixops4_id={})",
+                self.id
+            ));
+            return changes;
+        }
         if self.target.is_none() && self.rename_from.is_none() {
             changes.push(format!("create {label} as {}", self.section_type));
         } else if self.rename_from.is_some() {
@@ -352,14 +365,49 @@ async fn build_plans(input: &Input, configs: &[Config]) -> Result<Vec<Plan>> {
     let mut plans = Vec::new();
     for config in configs {
         let live = read_config(input, &config.name).await?;
+        let mut declared_ids = BTreeSet::new();
         for section in &config.sections {
+            declared_ids.insert(section.id.as_str());
             let plan = plan_section(&config.name, section, &live)?;
             if !plan.is_empty() {
                 plans.push(plan);
             }
         }
+        if input.prune_orphans {
+            plans.extend(plan_orphans(&config.name, &live, &declared_ids));
+        }
     }
     Ok(plans)
+}
+
+/// Sections we previously stamped with `nixops4_id` whose id is no longer
+/// declared. Only marker-bearing sections are candidates — stock anonymous
+/// sections and named sections the router shipped with are never removed.
+fn plan_orphans(config: &str, live: &LiveConfig, declared: &BTreeSet<&str>) -> Vec<Plan> {
+    live.values
+        .iter()
+        .filter_map(|(name, values)| {
+            let id = values.get("nixops4_id").and_then(Value::as_str)?;
+            if declared.contains(id) {
+                return None;
+            }
+            Some(Plan {
+                config: config.into(),
+                id: id.into(),
+                section_type: values
+                    .get(".type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                target: Some(name.clone()),
+                create_name: None,
+                rename_from: None,
+                remove_section: true,
+                deletes: vec![],
+                values: BTreeMap::new(),
+            })
+        })
+        .collect()
 }
 
 fn plan_section(config: &str, section: &Section, live: &LiveConfig) -> Result<Plan> {
@@ -463,6 +511,7 @@ fn plan_section(config: &str, section: &Section, live: &LiveConfig) -> Result<Pl
         target: resolved.target,
         create_name,
         rename_from: resolved.rename_from,
+        remove_section: false,
         deletes,
         values,
     })
@@ -593,48 +642,11 @@ fn render_script(plans: &[Plan], session: &str, rollback_timeout: u64) -> String
     );
     let mut commands = vec![lock_header];
     for plan in plans {
-        if let Some(source) = &plan.rename_from {
-            let target = plan.create_name.as_deref().unwrap_or_default();
-            let request = serde_json::json!({
-                "ubus_rpc_session": session,
-                "config": plan.config,
-                "section": source,
-                "name": target,
-            });
-            commands.push(ubus_command("rename", &request));
-        } else if plan.target.is_none() {
-            let mut request = serde_json::json!({
-                "ubus_rpc_session": session,
-                "config": plan.config,
-                "type": plan.section_type,
-                "values": plan.values,
-            });
-            if let Some(name) = plan.create_name.as_ref().filter(|name| !name.is_empty()) {
-                request["name"] = Value::String(name.clone());
-            }
-            commands.push(ubus_command("add", &request));
-        } else {
-            let target = plan.target.as_deref().unwrap_or_default();
-            if !plan.deletes.is_empty() {
-                let request = serde_json::json!({
-                    "ubus_rpc_session": session,
-                    "config": plan.config,
-                    "section": target,
-                    "options": plan.deletes,
-                });
-                commands.push(ubus_command("delete", &request));
-            }
-            if !plan.values.is_empty() {
-                let request = serde_json::json!({
-                    "ubus_rpc_session": session,
-                    "config": plan.config,
-                    "section": target,
-                    "values": plan.values,
-                });
-                commands.push(ubus_command("set", &request));
-            }
-        }
+        commands.extend(render_plan(plan, session));
     }
+    commands.push(op_marker(&format!(
+        "uci apply (rollback armed {rollback_timeout}s)"
+    )));
     commands.push(ubus_command(
         "apply",
         &serde_json::json!({
@@ -644,6 +656,106 @@ fn render_script(plans: &[Plan], session: &str, rollback_timeout: u64) -> String
         }),
     ));
     commands.join("\n") + "\n"
+}
+
+/// Renders the marker + ubus calls for one plan. Pure — golden-tested.
+fn render_plan(plan: &Plan, session: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    if plan.remove_section {
+        let target = plan.target.as_deref().unwrap_or_default();
+        commands.push(op_marker(&format!(
+            "remove orphan {}.{} [id={}]",
+            plan.config, target, plan.id
+        )));
+        commands.push(ubus_command(
+            "delete",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "config": plan.config,
+                "section": target,
+            }),
+        ));
+        return commands;
+    }
+    if let Some(source) = &plan.rename_from {
+        let target = plan.create_name.as_deref().unwrap_or_default();
+        commands.push(op_marker(&format!(
+            "rename {}.{} -> {target}",
+            plan.config, source
+        )));
+        commands.push(ubus_command(
+            "rename",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "config": plan.config,
+                "section": source,
+                "name": target,
+            }),
+        ));
+        return commands;
+    }
+    if plan.target.is_none() {
+        commands.push(op_marker(&format!(
+            "create {}.@{}[id={}]{}",
+            plan.config,
+            plan.section_type,
+            plan.id,
+            plan.create_name
+                .as_ref()
+                .map_or_else(String::new, |n| format!(" as {n}"))
+        )));
+        let mut request = serde_json::json!({
+            "ubus_rpc_session": session,
+            "config": plan.config,
+            "type": plan.section_type,
+            "values": plan.values,
+        });
+        if let Some(name) = plan.create_name.as_ref().filter(|name| !name.is_empty()) {
+            request["name"] = Value::String(name.clone());
+        }
+        commands.push(ubus_command("add", &request));
+        return commands;
+    }
+    let target = plan.target.as_deref().unwrap_or_default();
+    if !plan.deletes.is_empty() {
+        commands.push(op_marker(&format!(
+            "delete [{}] from {}.{}",
+            plan.deletes.join(", "),
+            plan.config,
+            target
+        )));
+        commands.push(ubus_command(
+            "delete",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "config": plan.config,
+                "section": target,
+                "options": plan.deletes,
+            }),
+        ));
+    }
+    if !plan.values.is_empty() {
+        commands.push(op_marker(&format!(
+            "set [{}] on {}.{}",
+            plan.values
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            plan.config,
+            target
+        )));
+        commands.push(ubus_command(
+            "set",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "config": plan.config,
+                "section": target,
+                "values": plan.values,
+            }),
+        ));
+    }
+    commands
 }
 
 async fn stage_and_apply(input: &Input, plans: &[Plan], session: &str) -> Result<()> {
@@ -656,6 +768,13 @@ fn ubus_command(method: &str, request: &Value) -> String {
         "ubus call uci {method} {} >/dev/null",
         quote_shell(&request.to_string())
     )
+}
+
+/// Marks each staged operation on stderr so a failed batch names the exact
+/// plan instead of dumping opaque BusyBox noise. Keys only — never values.
+/// Writes to `stderr` so it survives the `>/dev/null` on the ubus call.
+fn op_marker(text: &str) -> String {
+    format!("echo {} >&2", quote_shell(&format!("nixops4-op: {text}")))
 }
 
 fn render_restart_script(services: &[String]) -> String {
@@ -1043,6 +1162,7 @@ mod tests {
             secret_identity_files: Vec::new(),
             rollback_timeout: 60,
             reload_services: Vec::new(),
+            prune_orphans: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1088,6 +1208,7 @@ mod tests {
             target: None,
             create_name: Some("host_alpha".into()),
             rename_from: Some("cfg123".into()),
+            remove_section: false,
             deletes: vec![],
             values: BTreeMap::from([("nixops4_id".into(), Value::String("host_alpha".into()))]),
         };
@@ -1098,6 +1219,7 @@ mod tests {
             target: Some("lan".into()),
             create_name: None,
             rename_from: None,
+            remove_section: false,
             deletes: vec!["cruft".into()],
             values: BTreeMap::from([("limit".into(), Value::String("150".into()))]),
         };
@@ -1109,9 +1231,13 @@ until flock -n 9; do
 [ \"$(date +%s)\" -ge \"$lock_deadline\" ] && { echo 'another apply holds /tmp/nixops4-openwrt.lock' >&2; exit 1; }
 sleep 1
 done
+echo 'nixops4-op: rename dhcp.cfg123 -> host_alpha' >&2
 ubus call uci rename '{\"config\":\"dhcp\",\"name\":\"host_alpha\",\"section\":\"cfg123\",\"ubus_rpc_session\":\"sess42\"}' >/dev/null
+echo 'nixops4-op: delete [cruft] from dhcp.lan' >&2
 ubus call uci delete '{\"config\":\"dhcp\",\"options\":[\"cruft\"],\"section\":\"lan\",\"ubus_rpc_session\":\"sess42\"}' >/dev/null
+echo 'nixops4-op: set [limit] on dhcp.lan' >&2
 ubus call uci set '{\"config\":\"dhcp\",\"section\":\"lan\",\"ubus_rpc_session\":\"sess42\",\"values\":{\"limit\":\"150\"}}' >/dev/null
+echo 'nixops4-op: uci apply (rollback armed 60s)' >&2
 ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"sess42\"}' >/dev/null
 ";
         assert_eq!(script, expected);
@@ -1128,6 +1254,38 @@ ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"se
     /// Parity guard between the hand-written provider.nix schema and the
     /// serde structs: every schema-declared input must deserialize into
     /// `Input` (`deny_unknown_fields` rejects drift).
+    #[test]
+    fn orphan_pruning_only_touches_unmarked_ids() {
+        let live = LiveConfig {
+            values: BTreeMap::from([
+                (
+                    "cfg_orphan".into(),
+                    BTreeMap::from([
+                        (".type".into(), Value::String("demo".into())),
+                        ("nixops4_id".into(), Value::String("gone".into())),
+                    ]),
+                ),
+                (
+                    "cfg_kept".into(),
+                    BTreeMap::from([
+                        (".type".into(), Value::String("demo".into())),
+                        ("nixops4_id".into(), Value::String("kept".into())),
+                    ]),
+                ),
+                (
+                    "cfg_stock".into(),
+                    BTreeMap::from([(".type".into(), Value::String("demo".into()))]),
+                ),
+            ]),
+        };
+        let declared = BTreeSet::from(["kept"]);
+        let plans = plan_orphans("demo", &live, &declared);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].target.as_deref(), Some("cfg_orphan"));
+        assert!(plans[0].remove_section);
+        assert_eq!(plans[0].summary(), ["remove demo.cfg_orphan (orphan nixops4_id=gone)"]);
+    }
+
     #[test]
     fn schema_fields_deserialize_into_input() {
         let full = serde_json::json!({
@@ -1153,7 +1311,8 @@ ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"se
             "secretFlake": null,
             "secretIdentityFiles": [],
             "rollbackTimeout": 60,
-            "reloadServices": []
+            "reloadServices": [],
+            "pruneOrphans": false
         });
         let parsed: Input = serde_json::from_value(full).expect("schema inputs must parse");
         assert_eq!(parsed.host, "192.168.1.1");

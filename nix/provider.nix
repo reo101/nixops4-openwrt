@@ -48,6 +48,14 @@ in
           default = [ ];
           description = "Services restarted after a confirmed apply (e.g. dnsmasq).";
         };
+        pruneOrphans = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Delete sections previously stamped with our nixops4_id marker whose
+            id is no longer declared. Stock/unmarked sections are never touched.
+          '';
+        };
         configs = mkOption {
           type = types.listOf (types.submodule {
             options = {
