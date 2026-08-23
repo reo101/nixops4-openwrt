@@ -311,7 +311,11 @@ async fn evaluate_nix_document(expression: &[u8], flake: Option<&str>) -> Result
             .await
             .wrap_err("writing decrypted Nix document")?;
         tokio::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).await?;
-        let mut cmd = Command::new("nix");
+        // Pinned at build time via NIXOPS4_NIX_BIN so the spawned evaluator
+        // can never resolve to a stale or mixed-version nix from PATH.
+        let nix_bin =
+            std::env::var("NIXOPS4_NIX_BIN").unwrap_or_else(|_| "nix".to_string());
+        let mut cmd = Command::new(nix_bin);
         cmd.args([
             "--extra-experimental-features",
             "nix-command flakes",
