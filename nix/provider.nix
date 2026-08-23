@@ -25,7 +25,16 @@ in
         user = mkOption { type = types.str; default = "root"; };
         port = mkOption { type = types.port; default = 22; };
         identityFile = mkOption { type = types.nullOr types.str; default = null; };
-        dryRun = mkOption { type = types.bool; default = true; };
+        dryRun = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Report semantic changes without writing them. NixOps4 has no plan
+            phase (providers are only asked to mutate), so this input IS the
+            plan: it decrypts secrets, reads live state, and returns `changes`.
+            Set to false to opt in to mutation.
+          '';
+        };
         secretFile = mkOption { type = types.nullOr types.str; default = null; };
         secretFlake = mkOption {
           type = types.nullOr types.str;

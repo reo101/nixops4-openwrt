@@ -13,11 +13,19 @@ state.
 
 - `dryRun` defaults to `true`: `nixops4 apply` decrypts secrets, reads the live
   router, and reports semantic changes without writing them.
+- Why a provider-level flag at all: NixOps4's wire protocol (v0) has no plan
+  or read operation — providers are only ever asked to create or update, and
+  its preview phase evaluates Nix without contacting providers. A terraform-
+  style `plan` therefore cannot exist yet; see
+  [nixops4#161](https://github.com/nixops4/nixops4/issues/161) for the planned
+  `check` command. Until then, `dryRun = false` is the explicit opt-in to
+  mutation, and this input is the plan.
 - `dryRun = false` stages all operations into one rpcd session, arms a
   rollback window (`rollbackTimeout`, default 60s), then confirms only after
   the re-read plan converges to empty.
 - The resource is stateless so every apply checks live state. NixOps4's own
-  general drift detection is not implemented yet.
+  general drift detection is not implemented yet (upstream issue #161); this
+  provider re-reads and re-plans on every run by design.
 - Sections with `authoritative = true` delete undeclared options; sections with
   `authoritative = false` (inherited base sections like `dnsmasq`) keep them.
 - Anonymous sections are adopted via a `nixops4_id` UCI marker option or a
