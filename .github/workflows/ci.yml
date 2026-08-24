@@ -1,0 +1,34 @@
+name: CI
+on:
+  pull_request:
+  push:
+jobs:
+  tests:
+    name: Build, test, clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+        with:
+          github_token: '${{ github.token }}'
+      # Pulls from the public rix101 binary cache. Pushing back requires the
+      # CACHIX_AUTH_TOKEN secret (same Cachix token as reo101/rix101).
+      - uses: cachix/cachix-action@v15
+        with:
+          name: rix101
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+      - run: nix build .#packages.x86_64-linux.nixops4-openwrt --print-build-logs
+      - run: nix develop -c cargo test
+      - run: nix develop -c cargo clippy --tests -- -D warnings
+
+  flake-drift:
+    name: Check generated flake.nix / flake.lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+        with:
+          github_token: '${{ github.token }}'
+      - run: |
+          nix run .#write-flake
+          git diff --exit-code -- flake.nix flake.lock
