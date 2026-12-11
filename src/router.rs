@@ -7,6 +7,7 @@ use std::{
 use eyre::{bail, eyre, OptionExt, Result, WrapErr};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
@@ -59,12 +60,20 @@ pub struct Input {
     /// id is no longer declared. Stock/unmarked sections are never touched.
     #[serde(default)]
     prune_orphans: bool,
+    /// Plain files outside UCI, for example hostapd `wpa_psk_file` targets.
+    /// Public entries declare path and mode; the secret document supplies
+    /// content.
+    #[serde(default)]
+    files: Vec<FileSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SecretDocument {
+    #[serde(default)]
     configs: Vec<Config>,
+    #[serde(default)]
+    files: Vec<FileSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -95,6 +104,28 @@ struct Section {
     #[serde(default)]
     lists: BTreeMap<String, Vec<String>>,
 }
+
+/// Declaration of one plain file. Public and secret documents merge field by
+/// field, so a public entry can carry `path` and `mode` while the secret
+/// document supplies `content`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileSpec {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// Permission bits used when a file declaration omits `mode`.
+const DEFAULT_FILE_MODE: u32 = 0o644;
+
+/// Permission string positions mapped to their octal bit, in `ls` order.
+const FILE_PERM_BITS: [u32; 9] = [
+    0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
+];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct LiveConfig {
@@ -164,40 +195,57 @@ impl Plan {
 
 pub(crate) async fn reconcile(input: Input) -> Result<SectionOutput> {
     validate_input(&input)?;
-    let configs = merge_configs(&input).await?;
+    let secret = match input.secret_file.as_deref() {
+        Some(path) => Some(
+            decrypt_secret(path, &input.secret_identity_files, input.secret_flake.as_deref())
+                .await?,
+        ),
+        None => None,
+    };
+    let configs = merge_configs(&input, secret.as_ref())?;
+    let files = merge_files(&input, secret.as_ref())?;
     let plans = build_plans(&input, &configs).await?;
-    let changes = plans.iter().flat_map(Plan::summary).collect::<Vec<_>>();
+    let file_plans = plan_files(&input, &files).await?;
+    let mut changes = plans.iter().flat_map(Plan::summary).collect::<Vec<_>>();
+    changes.extend(file_plans.iter().flat_map(FilePlan::summary));
+    let changed = !plans.is_empty() || !file_plans.is_empty();
 
-    if !input.dry_run && !plans.is_empty() {
+    if !input.dry_run && changed {
         let session = create_session(&input).await?;
-        if let Err(error) = apply_and_verify(&input, &configs, &plans, &session).await {
-            let _ = session_action(&input, "rollback", &session).await;
-            let _ = session_destroy(&input, &session).await;
+        if let Err(error) = apply_and_verify(&input, &configs, &plans, &file_plans, &session).await {
+            roll_back(&input, &file_plans, &session).await;
             return Err(error);
         }
-        session_action(&input, "confirm", &session)
+        if let Err(error) = session_action(&input, "confirm", &session)
             .await
-            .wrap_err("confirming OpenWrt apply")?;
+            .wrap_err("confirming OpenWrt apply")
+        {
+            roll_back(&input, &file_plans, &session).await;
+            return Err(error);
+        }
         session_destroy(&input, &session).await.ok();
+        drop_file_backup(&input, &file_plans, &session).await.ok();
         restart_services(&input).await?;
     }
 
     Ok(SectionOutput {
-        changed: !plans.is_empty(),
-        applied: !input.dry_run && !plans.is_empty(),
+        changed,
+        applied: !input.dry_run && changed,
         changes,
     })
 }
 
-async fn merge_configs(input: &Input) -> Result<Vec<Config>> {
+/// Undoes an interrupted apply: UCI rollback, managed-file restore, session
+/// teardown. Every step is best effort so the first error stays visible.
+async fn roll_back(input: &Input, files: &[FilePlan], session: &str) {
+    let _ = session_action(input, "rollback", session).await;
+    let _ = restore_files(input, files, session).await;
+    let _ = session_destroy(input, session).await;
+}
+
+fn merge_configs(input: &Input, secret: Option<&SecretDocument>) -> Result<Vec<Config>> {
     let mut merged = index_configs(&input.configs, "public")?;
-    if let Some(path) = &input.secret_file {
-        let secret = decrypt_secret(
-            path,
-            &input.secret_identity_files,
-            input.secret_flake.as_deref(),
-        )
-        .await?;
+    if let Some(secret) = secret {
         let secret_configs = index_configs(&secret.configs, "secret")?;
         for (config_name, secret_config) in secret_configs {
             let destination = merged.entry(config_name.clone()).or_insert(Config {
@@ -266,6 +314,318 @@ fn index_configs(configs: &[Config], source: &str) -> Result<BTreeMap<String, Co
         result.insert(config.name.clone(), config.clone());
     }
     Ok(result)
+}
+
+fn index_files(files: &[FileSpec], source: &str) -> Result<BTreeMap<String, FileSpec>> {
+    let mut result = BTreeMap::new();
+    for file in files {
+        validate_path(&file.path)?;
+        if result.contains_key(&file.path) {
+            bail!("duplicate {source} file {:?}", file.path);
+        }
+        result.insert(file.path.clone(), file.clone());
+    }
+    Ok(result)
+}
+
+fn merge_files(input: &Input, secret: Option<&SecretDocument>) -> Result<Vec<DesiredFile>> {
+    let mut merged = index_files(&input.files, "public")?;
+    if let Some(secret) = secret {
+        for (path, secret_file) in index_files(&secret.files, "secret")? {
+            let destination = merged.entry(path).or_default();
+            destination.content = secret_file.content.or(destination.content.take());
+            destination.mode = secret_file.mode.or(destination.mode.take());
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(path, spec)| resolve_file(path, spec))
+        .collect()
+}
+
+fn resolve_file(path: String, spec: FileSpec) -> Result<DesiredFile> {
+    let content = spec
+        .content
+        .ok_or_else(|| eyre!("file {path:?} has no declared content"))?;
+    let mode = match spec.mode.as_deref() {
+        Some(mode) => parse_mode(&path, mode)?,
+        None => DEFAULT_FILE_MODE,
+    };
+    Ok(DesiredFile {
+        path,
+        content,
+        mode,
+    })
+}
+
+fn parse_mode(path: &str, mode: &str) -> Result<u32> {
+    let parsed = u32::from_str_radix(mode, 8)
+        .wrap_err_with(|| format!("file {path:?} mode {mode:?} is not octal"))?;
+    if parsed > 0o777 {
+        bail!("file {path:?} mode {mode:?} exceeds 0777");
+    }
+    Ok(parsed)
+}
+
+fn validate_path(path: &str) -> Result<()> {
+    let rest = path
+        .strip_prefix('/')
+        .ok_or_else(|| eyre!("file path must be absolute: {path:?}"))?;
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("file path must not contain whitespace or control characters: {path:?}");
+    }
+    if rest
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        bail!("file path must not contain empty, '.', or '..' components: {path:?}");
+    }
+    Ok(())
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesiredFile {
+    path: String,
+    content: String,
+    mode: u32,
+}
+
+/// One file that differs from live state, with everything needed to stage,
+/// verify and revert it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilePlan {
+    path: String,
+    content: String,
+    mode: u32,
+    create: bool,
+    content_changed: bool,
+    live_mode: Option<u32>,
+}
+
+impl FilePlan {
+    fn summary(&self) -> Vec<String> {
+        let mut detail = Vec::new();
+        if self.create {
+            detail.push(format!("mode {:04o}", self.mode));
+        } else {
+            if self.content_changed {
+                detail.push("content".to_string());
+            }
+            if let Some(live) = self.live_mode.filter(|live| *live != self.mode) {
+                detail.push(format!("mode {live:04o} -> {:04o}", self.mode));
+            }
+        }
+        let verb = if self.create { "create" } else { "update" };
+        vec![format!("{verb} file {} ({})", self.path, detail.join(", "))]
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LiveFile {
+    digest: Option<String>,
+    mode: Option<u32>,
+}
+
+fn plan_file(file: &DesiredFile, live: &LiveFile) -> Option<FilePlan> {
+    let create = live.digest.is_none();
+    let content_changed = live.digest.as_deref() != Some(digest_of(file.content.as_bytes()).as_str());
+    if !create && !content_changed && live.mode == Some(file.mode) {
+        return None;
+    }
+    Some(FilePlan {
+        path: file.path.clone(),
+        content: file.content.clone(),
+        mode: file.mode,
+        create,
+        content_changed,
+        live_mode: live.mode,
+    })
+}
+
+async fn plan_files(input: &Input, files: &[DesiredFile]) -> Result<Vec<FilePlan>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = files.iter().map(|file| file.path.clone()).collect::<Vec<_>>();
+    let live = read_files(input, &paths).await?;
+    let mut plans = Vec::new();
+    for file in files {
+        let state = live.get(&file.path).cloned().unwrap_or_default();
+        if let Some(plan) = plan_file(file, &state) {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+async fn read_files(input: &Input, paths: &[String]) -> Result<BTreeMap<String, LiveFile>> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut script = String::new();
+    for path in paths {
+        let quoted = quote_shell(path);
+        script.push_str(&format!(
+            "if [ -f {quoted} ]; then\n\
+             printf '%s\\t%s\\t%s\\n' {quoted} \"$(sha256sum < {quoted} | cut -d' ' -f1)\" \"$(ls -lLd {quoted} | cut -c1-10)\"\n\
+             elif [ -e {quoted} ]; then\n\
+             printf '%s\\t?\\n' {quoted}\n\
+             else\n\
+             printf '%s\\t-\\n' {quoted}\n\
+             fi\n"
+        ));
+    }
+    let stdout = run_ssh_capture(input, &script).await?;
+    parse_file_states(&String::from_utf8_lossy(&stdout), paths)
+}
+
+fn parse_file_states(stdout: &str, paths: &[String]) -> Result<BTreeMap<String, LiveFile>> {
+    let requested = paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let mut states = BTreeMap::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('\t');
+        let path = fields.next().unwrap_or_default();
+        if !requested.contains(path) {
+            bail!("unexpected live state line for {path:?}");
+        }
+        let mut state = LiveFile::default();
+        match fields.next() {
+            Some("-") => {}
+            Some("?") => bail!("file {path:?} exists but is not a regular file"),
+            Some(digest) => {
+                let perms = fields
+                    .next()
+                    .ok_or_else(|| eyre!("file {path:?}: missing permission string"))?;
+                if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!("file {path:?}: unexpected sha256 {digest:?}");
+                }
+                state.digest = Some(digest.to_string());
+                state.mode = Some(parse_perms(path, perms)?);
+            }
+            None => bail!("malformed live state line for {path:?}"),
+        }
+        if fields.next().is_some() {
+            bail!("malformed live state line for {path:?}");
+        }
+        if states.insert(path.to_string(), state).is_some() {
+            bail!("duplicate live state for {path:?}");
+        }
+    }
+    for path in paths {
+        if !states.contains_key(path) {
+            bail!("no live state reported for {path:?}");
+        }
+    }
+    Ok(states)
+}
+
+fn parse_perms(path: &str, perms: &str) -> Result<u32> {
+    let mut chars = perms.chars();
+    match chars.next() {
+        Some('-') => {}
+        _ => bail!("file {path:?} is not a regular file"),
+    }
+    let mut mode = 0;
+    for bit in FILE_PERM_BITS {
+        match chars.next() {
+            Some('-' | 'S' | 'T') => {}
+            Some('r' | 'w' | 'x' | 's' | 't') => mode |= bit,
+            other => bail!("file {path:?}: unexpected permission character {other:?}"),
+        }
+    }
+    if chars.next().is_some() {
+        bail!("file {path:?}: long permission string {perms:?}");
+    }
+    Ok(mode)
+}
+
+async fn verify_files(input: &Input, plans: &[FilePlan]) -> Result<()> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+    let paths = plans.iter().map(|plan| plan.path.clone()).collect::<Vec<_>>();
+    let live = read_files(input, &paths).await?;
+    for plan in plans {
+        let state = live.get(&plan.path).cloned().unwrap_or_default();
+        let expected = digest_of(plan.content.as_bytes());
+        if state.digest.as_deref() != Some(expected.as_str()) {
+            bail!("{} did not converge to the declared content", plan.path);
+        }
+        if state.mode != Some(plan.mode) {
+            bail!("{} did not converge to the declared mode", plan.path);
+        }
+    }
+    Ok(())
+}
+
+fn backup_dir(session: &str) -> String {
+    format!("/tmp/nixops4-openwrt-files.{session}")
+}
+
+fn render_file_stage(plan: &FilePlan, slot: usize, session: &str) -> Vec<String> {
+    let saved = quote_shell(&format!("{}/{slot}", backup_dir(session)));
+    let path = quote_shell(&plan.path);
+    let mut commands = vec![op_marker(&format!(
+        "{} file {} (mode {:04o})",
+        if plan.create { "create" } else { "replace" },
+        plan.path,
+        plan.mode
+    ))];
+    if !plan.create {
+        commands.push(format!(
+            "if [ -e {path} ]; then cp -p {path} {saved}; fi"
+        ));
+    }
+    commands.push(format!("mkdir -p \"$(dirname {path})\""));
+    commands.push(format!("tmp=$(mktemp {path}.XXXXXX)"));
+    commands.push(format!(
+        "printf '%s' {} > \"$tmp\"",
+        quote_shell(&plan.content)
+    ));
+    commands.push(format!("chmod {:04o} \"$tmp\"", plan.mode));
+    commands.push(format!("mv -f \"$tmp\" {path}"));
+    commands
+}
+
+fn render_file_restore(plans: &[FilePlan], session: &str) -> String {
+    let backup = quote_shell(&backup_dir(session));
+    let mut commands = vec![op_marker(&format!(
+        "restore {} managed file(s)",
+        plans.len()
+    ))];
+    for (slot, plan) in plans.iter().enumerate() {
+        let path = quote_shell(&plan.path);
+        if plan.create {
+            commands.push(format!("rm -f {path}"));
+        } else {
+            let saved = quote_shell(&format!("{}/{slot}", backup_dir(session)));
+            commands.push(format!("if [ -f {saved} ]; then mv -f {saved} {path}; fi"));
+        }
+    }
+    commands.push(format!("rm -rf {backup}"));
+    commands.join("\n") + "\n"
+}
+
+async fn restore_files(input: &Input, plans: &[FilePlan], session: &str) -> Result<()> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+    run_ssh_script(input, &render_file_restore(plans, session)).await
+}
+
+async fn drop_file_backup(input: &Input, plans: &[FilePlan], session: &str) -> Result<()> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+    let backup = quote_shell(&backup_dir(session));
+    run_ssh_script(input, &format!("rm -rf {backup}\n")).await
 }
 
 async fn decrypt_secret(
@@ -611,24 +971,39 @@ async fn apply_and_verify(
     input: &Input,
     configs: &[Config],
     plans: &[Plan],
+    files: &[FilePlan],
     session: &str,
 ) -> Result<()> {
-    stage_and_apply(input, plans, session).await?;
+    stage_and_apply(input, plans, files, session).await?;
     let deadline =
         Instant::now() + Duration::from_secs(input.rollback_timeout - ROLLBACK_MARGIN_SECS);
     loop {
-        match build_plans(input, configs).await {
-            Ok(remaining) if remaining.is_empty() => return Ok(()),
-            Ok(_) | Err(_) if Instant::now() < deadline => sleep(Duration::from_secs(1)).await,
-            Ok(_) => bail!("OpenWrt apply did not converge before rollback deadline"),
+        let converged = match build_plans(input, configs).await {
+            Ok(remaining) => remaining.is_empty(),
             Err(error) => return Err(error).wrap_err("reconnecting after OpenWrt apply"),
+        };
+        if converged {
+            match verify_files(input, files).await {
+                Ok(()) => return Ok(()),
+                Err(_) if Instant::now() < deadline => {}
+                Err(error) => return Err(error),
+            }
+        } else if Instant::now() >= deadline {
+            bail!("OpenWrt apply did not converge before rollback deadline");
         }
+        sleep(Duration::from_secs(1)).await;
     }
 }
 
-/// Renders the exact remote script: lock header, one ubus call per staged
-/// operation, single rollback-armed apply. Pure — golden-tested.
-fn render_script(plans: &[Plan], session: &str, rollback_timeout: u64) -> String {
+/// Renders the exact remote script: lock header, staged file writes with
+/// backups, one ubus call per staged operation, single rollback-armed apply.
+/// Pure — golden-tested.
+fn render_script(
+    plans: &[Plan],
+    files: &[FilePlan],
+    session: &str,
+    rollback_timeout: u64,
+) -> String {
     // OpenWrt's flock is BusyBox: no -w/-t timeout option. Poll -n against a
     // shell-computed deadline instead.
     let lock_header = format!(
@@ -641,6 +1016,14 @@ fn render_script(plans: &[Plan], session: &str, rollback_timeout: u64) -> String
          done"
     );
     let mut commands = vec![lock_header];
+    if !files.is_empty() {
+        let backup = quote_shell(&backup_dir(session));
+        commands.push(format!("rm -rf {backup}"));
+        commands.push(format!("mkdir -p {backup}"));
+        for (slot, file) in files.iter().enumerate() {
+            commands.extend(render_file_stage(file, slot, session));
+        }
+    }
     for plan in plans {
         commands.extend(render_plan(plan, session));
     }
@@ -758,8 +1141,13 @@ fn render_plan(plan: &Plan, session: &str) -> Vec<String> {
     commands
 }
 
-async fn stage_and_apply(input: &Input, plans: &[Plan], session: &str) -> Result<()> {
-    let script = render_script(plans, session, input.rollback_timeout);
+async fn stage_and_apply(
+    input: &Input,
+    plans: &[Plan],
+    files: &[FilePlan],
+    session: &str,
+) -> Result<()> {
+    let script = render_script(plans, files, session, input.rollback_timeout);
     run_ssh_script(input, &script).await
 }
 
@@ -884,11 +1272,11 @@ async fn run_ssh_json<T: DeserializeOwned>(input: &Input, command: &str) -> Resu
     serde_json::from_slice(&output.stdout).wrap_err("parsing OpenWrt JSON response")
 }
 
-async fn run_ssh_script(input: &Input, script: &str) -> Result<()> {
+async fn run_ssh_capture(input: &Input, script: &str) -> Result<Vec<u8>> {
     let mut child = ssh(input)
         .arg("sh -eu")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .wrap_err_with(|| eyre!("connecting to OpenWrt host {}", input.host))?;
@@ -901,9 +1289,13 @@ async fn run_ssh_script(input: &Input, script: &str) -> Result<()> {
         .wrap_err("writing script to OpenWrt shell")?;
     let output = child.wait_with_output().await?;
     if !output.status.success() {
-        bail!("OpenWrt transaction failed: {}", stderr_of(&output));
+        bail!("OpenWrt command failed: {}", stderr_of(&output));
     }
-    Ok(())
+    Ok(output.stdout)
+}
+
+async fn run_ssh_script(input: &Input, script: &str) -> Result<()> {
+    run_ssh_capture(input, script).await.map(|_| ())
 }
 
 fn ssh(input: &Input) -> Command {
@@ -940,8 +1332,8 @@ fn stderr_of(output: &std::process::Output) -> String {
 
 fn validate_input(input: &Input) -> Result<()> {
     validate_connection(&input.host, &input.user)?;
-    if input.configs.is_empty() && input.secret_file.is_none() {
-        bail!("configs must not be empty without a secretFile");
+    if input.configs.is_empty() && input.files.is_empty() && input.secret_file.is_none() {
+        bail!("configs and files must not both be empty without a secretFile");
     }
     if input.rollback_timeout < 2 * ROLLBACK_MARGIN_SECS {
         bail!(
@@ -954,6 +1346,7 @@ fn validate_input(input: &Input) -> Result<()> {
         }
     }
     let configs = index_configs(&input.configs, "public")?;
+    index_files(&input.files, "public")?;
     for svc in &input.reload_services {
         validate_identifier("service name", svc)?;
     }
@@ -1163,11 +1556,9 @@ mod tests {
             rollback_timeout: 60,
             reload_services: Vec::new(),
             prune_orphans: false,
+            files: Vec::new(),
         };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let merged = rt.block_on(merge_configs(&input)).unwrap();
+        let merged = merge_configs(&input, None).unwrap();
         assert_eq!(merged[0].sections[0].options["value"], "new");
     }
 
@@ -1223,7 +1614,7 @@ mod tests {
             deletes: vec!["cruft".into()],
             values: BTreeMap::from([("limit".into(), Value::String("150".into()))]),
         };
-        let script = render_script(&[rename, set_delete], "sess42", 60);
+        let script = render_script(&[rename, set_delete], &[], "sess42", 60);
         let expected = "\
 exec 9>/tmp/nixops4-openwrt.lock
 lock_deadline=$(( $(date +%s) + 60 ))
@@ -1310,16 +1701,141 @@ ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"se
             "secretFile": null,
             "secretFlake": null,
             "secretIdentityFiles": [],
+            "files": [{
+                "path": "/etc/hostapd/default_radio0.psk",
+                "content": null,
+                "mode": "600"
+            }],
             "rollbackTimeout": 60,
             "reloadServices": [],
             "pruneOrphans": false
         });
         let parsed: Input = serde_json::from_value(full).expect("schema inputs must parse");
         assert_eq!(parsed.host, "192.168.1.1");
+        assert_eq!(parsed.files.len(), 1);
 
         // Unknown fields (drift between provider.nix and Rust) must fail.
         let mut drifted = serde_json::json!({ "host": "h", "configs": [] });
         drifted["bogusOption"] = serde_json::json!(1);
         assert!(serde_json::from_value::<Input>(drifted).is_err());
+    }
+    #[test]
+    fn file_plan_detects_create_and_mode_drift() {
+        let desired = DesiredFile {
+            path: "/etc/hostapd/default_radio0.psk".into(),
+            content: "psk0".into(),
+            mode: 0o600,
+        };
+        let created = plan_file(&desired, &LiveFile::default()).expect("missing file plans a create");
+        assert!(created.create);
+        assert_eq!(
+            created.summary(),
+            ["create file /etc/hostapd/default_radio0.psk (mode 0600)"]
+        );
+        let live = LiveFile {
+            digest: Some(digest_of(b"psk0")),
+            mode: Some(0o644),
+        };
+        let updated = plan_file(&desired, &live).expect("mode drift plans an update");
+        assert!(!updated.create);
+        assert!(!updated.content_changed);
+        assert_eq!(
+            updated.summary(),
+            ["update file /etc/hostapd/default_radio0.psk (mode 0644 -> 0600)"]
+        );
+        let settled = LiveFile {
+            digest: Some(digest_of(b"psk0")),
+            mode: Some(0o600),
+        };
+        assert!(plan_file(&desired, &settled).is_none());
+    }
+
+    #[test]
+    fn secret_files_merge_into_public_declarations() {
+        let input = Input {
+            host: "router".into(),
+            user: "root".into(),
+            port: 22,
+            identity_file: None,
+            dry_run: true,
+            configs: Vec::new(),
+            files: vec![FileSpec {
+                path: "/etc/hostapd/default_radio0.psk".into(),
+                content: None,
+                mode: Some("600".into()),
+            }],
+            secret_file: None,
+            secret_flake: None,
+            secret_identity_files: Vec::new(),
+            rollback_timeout: 60,
+            reload_services: Vec::new(),
+            prune_orphans: false,
+        };
+        let secret = SecretDocument {
+            configs: Vec::new(),
+            files: vec![
+                FileSpec {
+                    path: "/etc/hostapd/default_radio0.psk".into(),
+                    content: Some("psk0".into()),
+                    mode: None,
+                },
+                FileSpec {
+                    path: "/etc/hostapd/default_radio1.psk".into(),
+                    content: Some("psk1".into()),
+                    mode: Some("640".into()),
+                },
+            ],
+        };
+        let merged = merge_files(&input, Some(&secret)).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].path, "/etc/hostapd/default_radio0.psk");
+        assert_eq!(merged[0].content, "psk0");
+        assert_eq!(merged[0].mode, 0o600);
+        assert_eq!(merged[1].mode, 0o640);
+    }
+
+    #[test]
+    fn file_paths_and_modes_are_validated() {
+        assert!(validate_path("/etc/config/network").is_ok());
+        assert!(validate_path("etc/config").is_err());
+        assert!(validate_path("/etc//network").is_err());
+        assert!(validate_path("/etc/../network").is_err());
+        assert!(validate_path("/etc/hostapd/").is_err());
+        assert!(parse_mode("/x", "600").is_ok());
+        assert!(parse_mode("/x", "0888").is_err());
+        assert!(parse_mode("/x", "1777").is_err());
+        assert_eq!(parse_perms("/x", "-rw-------").unwrap(), 0o600);
+        assert_eq!(parse_perms("/x", "-rw-r--r--").unwrap(), 0o644);
+        assert!(parse_perms("/x", "drwxr-xr-x").is_err());
+    }
+
+    #[test]
+    fn golden_restore_script_reverts_each_file() {
+        let created = FilePlan {
+            path: "/etc/hostapd/default_radio0.psk".into(),
+            content: "psk0".into(),
+            mode: 0o600,
+            create: true,
+            content_changed: true,
+            live_mode: None,
+        };
+        let replaced = FilePlan {
+            path: "/etc/config/network".into(),
+            content: "x".into(),
+            mode: 0o600,
+            create: false,
+            content_changed: true,
+            live_mode: Some(0o600),
+        };
+        let expected = "\
+echo 'nixops4-op: restore 2 managed file(s)' >&2
+rm -f '/etc/hostapd/default_radio0.psk'
+if [ -f '/tmp/nixops4-openwrt-files.sess42/1' ]; then mv -f '/tmp/nixops4-openwrt-files.sess42/1' '/etc/config/network'; fi
+rm -rf '/tmp/nixops4-openwrt-files.sess42'
+";
+        assert_eq!(
+            render_file_restore(&[created, replaced], "sess42"),
+            expected
+        );
     }
 }

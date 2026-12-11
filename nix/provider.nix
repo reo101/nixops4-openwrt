@@ -56,6 +56,37 @@ in
             id is no longer declared. Stock/unmarked sections are never touched.
           '';
         };
+          files = mkOption {
+            type = types.listOf (types.submodule {
+              options = {
+                path = mkOption {
+                  type = types.strMatching "/[^[:space:]]+";
+                  description = "Absolute path on the router.";
+                };
+                content = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = ''
+                    Full file content. Leave null in public configuration and
+                    declare the content in the secret document.
+                  '';
+                };
+                mode = mkOption {
+                  type = types.nullOr (types.strMatching "[0-7]{3}");
+                  default = null;
+                  description = "Octal permission bits, for example \"600\". Defaults to 644.";
+                };
+              };
+            }
+          );
+          default = [ ];
+          description = ''
+            Plain files outside UCI, written atomically as root:root. Public
+            and secret entries merge by path, and secret fields win. Use this
+            for hostapd wpa_psk_file targets such as
+            /etc/hostapd/default_radio0.psk.
+          '';
+        };
         configs = mkOption {
           type = types.listOf (types.submodule {
             options = {

@@ -34,6 +34,11 @@ state.
 - Secrets never enter Nix evaluation: `secretFile` is age-encrypted, decrypted
   by the provider at apply time (YubiKey-friendly), and optionally evaluated as
   a Nix function receiving the full flake (`secretFlake`).
+- `files` manages plain files outside UCI (for example hostapd
+  `wpa_psk_file` targets): atomic write as root:root, declared mode,
+  digest re-read verification, and restore from a pre-apply backup when a
+  later step fails. Public entries carry `path` and `mode`; the secret
+  document supplies `content`.
 - `reloadServices` restarts services (e.g. `dnsmasq`) after a confirmed apply;
   restart failures surface but never undo committed config.
 
@@ -60,3 +65,35 @@ Add the flake and provider module, then declare resources:
 
 See [`example/deployment.nix`](example/deployment.nix) for a whole-router
 resource with public sections and runtime secrets.
+
+## Managed files
+
+`files` entries merge by path between the public input and the decrypted
+secret document, so permissions stay reviewable in Nix while the content
+stays encrypted:
+
+```nix
+{
+  inputs.files = [
+    { path = "/etc/hostapd/default_radio0.psk"; mode = "600"; }
+    { path = "/etc/hostapd/default_radio1.psk"; mode = "600"; }
+  ];
+}
+```
+
+The matching secret document supplies the content:
+
+```nix
+{ lib, ... }: {
+  files = [
+    { path = "/etc/hostapd/default_radio0.psk"; content = "guest-psk-0\n"; }
+    { path = "/etc/hostapd/default_radio1.psk"; content = "guest-psk-1\n"; }
+  ];
+}
+```
+
+Writes go through `mktemp` in the target directory, then `chmod` and
+`mv -f`, so a reader never sees a partial file. Every managed file is
+re-read and compared by SHA-256 and mode after apply; a mismatch restores
+the previous file (or removes a created one) and rolls the UCI session
+back.

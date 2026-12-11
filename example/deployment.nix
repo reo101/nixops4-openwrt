@@ -49,6 +49,15 @@
           ];
         }
       ];
+
+      # FIXME: pseudocode — public half of a managed plain file. The secret
+      # document supplies `content` for the same path.
+      files = [
+        {
+          path = "/etc/hostapd/default_radio0.psk";
+          mode = "600";
+        }
+      ];
     };
   };
 }
