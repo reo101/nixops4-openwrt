@@ -1351,12 +1351,12 @@ fn validate_input(input: &Input) -> Result<()> {
         validate_identifier("service name", svc)?;
     }
     for config in configs.values() {
-        validate_identifier("config", &config.name)?;
+        validate_uci_name("config", &config.name)?;
         for section in &config.sections {
             validate_identifier("section id", &section.id)?;
             validate_identifier("section type", &section.section_type)?;
             if let Some(name) = &section.name {
-                validate_identifier("section name", name)?;
+                validate_uci_name("section name", name)?;
             }
             if section
                 .options
@@ -1374,7 +1374,7 @@ fn validate_input(input: &Input) -> Result<()> {
                 .chain(section.lists.keys())
                 .chain(section.r#match.keys())
             {
-                validate_identifier("option name", key)?;
+                validate_uci_name("option name", key)?;
             }
         }
     }
@@ -1403,6 +1403,20 @@ fn validate_identifier(label: &str, value: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
         bail!("{label} must contain only ASCII letters, digits, underscores, and hyphens");
+    }
+    Ok(())
+}
+
+/// UCI rejects hyphens in config, section and option names: `ubus call uci
+/// add` answers "Invalid argument" for a section named
+/// `host_iot_hp-laserjet-m110`.
+fn validate_uci_name(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("{label} must contain only ASCII letters, digits, and underscores: {value:?}");
     }
     Ok(())
 }
@@ -1837,5 +1851,13 @@ rm -rf '/tmp/nixops4-openwrt-files.sess42'
             render_file_restore(&[created, replaced], "sess42"),
             expected
         );
+    }
+    #[test]
+    fn uci_names_reject_hyphens() {
+        assert!(validate_uci_name("config", "network").is_ok());
+        assert!(validate_uci_name("section name", "host_iot_hp_laserjet_m110").is_ok());
+        assert!(validate_uci_name("section name", "host_iot_hp-laserjet-m110").is_err());
+        assert!(validate_uci_name("option name", "wpa_psk_file").is_ok());
+        assert!(validate_identifier("section type", "wifi-iface").is_ok());
     }
 }
