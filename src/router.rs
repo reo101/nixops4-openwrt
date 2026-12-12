@@ -189,6 +189,9 @@ impl Plan {
                 .filter(|key| key.as_str() != "nixops4_id")
                 .map(|key| format!("set {label}.{key}")),
         );
+        if changes.is_empty() {
+            changes.push(format!("set {label}.nixops4_id"));
+        }
         changes
     }
 }
@@ -978,18 +981,23 @@ async fn apply_and_verify(
     let deadline =
         Instant::now() + Duration::from_secs(input.rollback_timeout - ROLLBACK_MARGIN_SECS);
     loop {
-        let converged = match build_plans(input, configs).await {
-            Ok(remaining) => remaining.is_empty(),
+        let remaining = match build_plans(input, configs).await {
+            Ok(remaining) => remaining,
             Err(error) => return Err(error).wrap_err("reconnecting after OpenWrt apply"),
         };
-        if converged {
+        if remaining.is_empty() {
             match verify_files(input, files).await {
                 Ok(()) => return Ok(()),
                 Err(_) if Instant::now() < deadline => {}
                 Err(error) => return Err(error),
             }
         } else if Instant::now() >= deadline {
-            bail!("OpenWrt apply did not converge before rollback deadline");
+            let detail = remaining
+                .iter()
+                .flat_map(Plan::summary)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("OpenWrt apply did not converge before rollback deadline: {detail}");
         }
         sleep(Duration::from_secs(1)).await;
     }
@@ -1859,5 +1867,20 @@ rm -rf '/tmp/nixops4-openwrt-files.sess42'
         assert!(validate_uci_name("section name", "host_iot_hp-laserjet-m110").is_err());
         assert!(validate_uci_name("option name", "wpa_psk_file").is_ok());
         assert!(validate_identifier("section type", "wifi-iface").is_ok());
+    }
+    #[test]
+    fn marker_only_plan_is_visible() {
+        let plan = Plan {
+            config: "network".into(),
+            id: "lan_bridge".into(),
+            section_type: "device".into(),
+            target: Some("cfg123".into()),
+            create_name: None,
+            rename_from: None,
+            remove_section: false,
+            deletes: Vec::new(),
+            values: BTreeMap::from([("nixops4_id".into(), Value::String("lan_bridge".into()))]),
+        };
+        assert_eq!(plan.summary(), ["set network.cfg123.nixops4_id"]);
     }
 }
