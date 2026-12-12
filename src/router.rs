@@ -65,6 +65,18 @@ pub struct Input {
     /// content.
     #[serde(default)]
     files: Vec<FileSpec>,
+    /// Services that `uci apply` may reload implicitly. A reload can drop
+    /// SSH, for example when `network` and `wpad` restart the bridge and the
+    /// radios. The apply refuses to mutate until every service that would
+    /// reload is listed here.
+    #[serde(default)]
+    allow_reload: Vec<String>,
+    /// Write UCI config without reloading services. `uci apply` reloads every
+    /// service that names a changed config in `procd_add_reload_trigger`, which
+    /// restarts the bridge and the radios. Commit-only writes the files and
+    /// leaves services alone; use `reloadServices` for chosen restarts.
+    #[serde(default)]
+    commit_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -209,25 +221,42 @@ pub(crate) async fn reconcile(input: Input) -> Result<SectionOutput> {
     let files = merge_files(&input, secret.as_ref())?;
     let plans = build_plans(&input, &configs).await?;
     let file_plans = plan_files(&input, &files).await?;
+    let reloads = plan_reloads(&input, &plans).await?;
     let mut changes = plans.iter().flat_map(Plan::summary).collect::<Vec<_>>();
     changes.extend(file_plans.iter().flat_map(FilePlan::summary));
+    if input.commit_only {
+        if !plans.is_empty() {
+            changes.push(format!(
+                "commit {} config(s) without reloading services",
+                changed_configs(&plans).len()
+            ));
+        }
+    } else {
+        changes.extend(reloads.iter().map(ReloadTarget::summary));
+    }
     let changed = !plans.is_empty() || !file_plans.is_empty();
 
     if !input.dry_run && changed {
+        if !input.commit_only {
+            enforce_reloads(&input, &reloads)?;
+        }
         let session = create_session(&input).await?;
         if let Err(error) = apply_and_verify(&input, &configs, &plans, &file_plans, &session).await {
-            roll_back(&input, &file_plans, &session).await;
+            roll_back(&input, &plans, &file_plans, &session).await;
             return Err(error);
         }
-        if let Err(error) = session_action(&input, "confirm", &session)
-            .await
-            .wrap_err("confirming OpenWrt apply")
-        {
-            roll_back(&input, &file_plans, &session).await;
-            return Err(error);
+        if !input.commit_only {
+            if let Err(error) = session_action(&input, "confirm", &session)
+                .await
+                .wrap_err("confirming OpenWrt apply")
+            {
+                roll_back(&input, &plans, &file_plans, &session).await;
+                return Err(error);
+            }
         }
         session_destroy(&input, &session).await.ok();
         drop_file_backup(&input, &file_plans, &session).await.ok();
+        drop_uci_backup(&input, &plans, &session).await.ok();
         restart_services(&input).await?;
     }
 
@@ -238,12 +267,68 @@ pub(crate) async fn reconcile(input: Input) -> Result<SectionOutput> {
     })
 }
 
-/// Undoes an interrupted apply: UCI rollback, managed-file restore, session
-/// teardown. Every step is best effort so the first error stays visible.
-async fn roll_back(input: &Input, files: &[FilePlan], session: &str) {
-    let _ = session_action(input, "rollback", session).await;
+/// Undoes an interrupted apply: UCI rollback or config restore, managed-file
+/// restore, session teardown. Every step is best effort so the first error
+/// stays visible.
+async fn roll_back(input: &Input, plans: &[Plan], files: &[FilePlan], session: &str) {
+    if input.commit_only {
+        let _ = restore_uci_backup(input, plans, session).await;
+    } else {
+        let _ = session_action(input, "rollback", session).await;
+    }
     let _ = restore_files(input, files, session).await;
     let _ = session_destroy(input, session).await;
+}
+
+fn uci_backup_dir(session: &str) -> String {
+    format!("/tmp/nixops4-openwrt-uci.{session}")
+}
+
+fn changed_configs(plans: &[Plan]) -> BTreeSet<&str> {
+    plans.iter().map(|plan| plan.config.as_str()).collect()
+}
+
+/// Copies every config that is about to change. Commit-only mode has no
+/// router-side rollback timer, so this backup is the recovery path.
+fn render_uci_backup(plans: &[Plan], session: &str) -> Vec<String> {
+    let backup = quote_shell(&uci_backup_dir(session));
+    let mut commands = vec![format!("rm -rf {backup}"), format!("mkdir -p {backup}")];
+    for config in changed_configs(plans) {
+        let source = quote_shell(&format!("/etc/config/{config}"));
+        let saved = quote_shell(&format!("{}/{config}", uci_backup_dir(session)));
+        commands.push(format!("if [ -e {source} ]; then cp -p {source} {saved}; fi"));
+    }
+    commands
+}
+
+fn render_uci_restore(plans: &[Plan], session: &str) -> String {
+    let backup = quote_shell(&uci_backup_dir(session));
+    let mut commands = vec![op_marker(&format!(
+        "restore {} config(s) from backup",
+        changed_configs(plans).len()
+    ))];
+    for config in changed_configs(plans) {
+        let target = quote_shell(&format!("/etc/config/{config}"));
+        let saved = quote_shell(&format!("{}/{config}", uci_backup_dir(session)));
+        commands.push(format!("if [ -f {saved} ]; then cp -p {saved} {target}; fi"));
+    }
+    commands.push(format!("rm -rf {backup}"));
+    commands.join("\n") + "\n"
+}
+
+async fn restore_uci_backup(input: &Input, plans: &[Plan], session: &str) -> Result<()> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+    run_ssh_script(input, &render_uci_restore(plans, session)).await
+}
+
+async fn drop_uci_backup(input: &Input, plans: &[Plan], session: &str) -> Result<()> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+    let backup = quote_shell(&uci_backup_dir(session));
+    run_ssh_script(input, &format!("rm -rf {backup}\n")).await
 }
 
 fn merge_configs(input: &Input, secret: Option<&SecretDocument>) -> Result<Vec<Config>> {
@@ -970,6 +1055,95 @@ fn find_matches(section: &Section, live: &LiveConfig, skip_marked: bool) -> Vec<
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReloadTarget {
+    service: String,
+    configs: Vec<String>,
+}
+
+impl ReloadTarget {
+    fn summary(&self) -> String {
+        format!("reload {} ({})", self.service, self.configs.join(", "))
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.service, self.configs.join(", "))
+    }
+}
+
+/// Maps each init script to the UCI configs that reload it. `uci apply`
+/// reloads services through the `procd_add_reload_trigger` declarations that
+/// the scripts register.
+async fn read_reload_triggers(input: &Input) -> Result<Vec<ReloadTarget>> {
+    let script = "for f in /etc/init.d/*; do\n\
+                  [ -f \"$f\" ] || continue\n\
+                  line=$(awk '/procd_add_reload_trigger/ { print; exit }' \"$f\")\n\
+                  if [ -n \"$line\" ]; then printf '%s\\t%s\\n' \"${f##*/}\" \"$line\"; fi\n\
+                  done\n";
+    let stdout = run_ssh_capture(input, script).await?;
+    Ok(parse_reload_triggers(&String::from_utf8_lossy(&stdout)))
+}
+
+fn parse_reload_triggers(stdout: &str) -> Vec<ReloadTarget> {
+    let mut targets = Vec::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let Some((service, declaration)) = line.split_once('\t') else {
+            continue;
+        };
+        let configs = declaration
+            .split_whitespace()
+            .skip(1)
+            .map(|token| token.trim_matches(['"', '\'']))
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if !configs.is_empty() {
+            targets.push(ReloadTarget {
+                service: service.to_owned(),
+                configs,
+            });
+        }
+    }
+    targets.sort_by(|a, b| a.service.cmp(&b.service));
+    targets
+}
+
+/// Services that `uci apply` reloads for the configs that actually change.
+async fn plan_reloads(input: &Input, plans: &[Plan]) -> Result<Vec<ReloadTarget>> {
+    let changed = plans
+        .iter()
+        .map(|plan| plan.config.as_str())
+        .collect::<BTreeSet<_>>();
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = read_reload_triggers(input).await?;
+    targets.retain(|target| {
+        target
+            .configs
+            .iter()
+            .any(|config| changed.contains(config.as_str()))
+    });
+    Ok(targets)
+}
+
+/// A reload can drop SSH: `network` restarts the bridge and `wpad` restarts
+/// the radios. Refuse to mutate until every affected service is declared.
+fn enforce_reloads(input: &Input, targets: &[ReloadTarget]) -> Result<()> {
+    let blocked = targets
+        .iter()
+        .filter(|target| !input.allow_reload.contains(&target.service))
+        .map(ReloadTarget::label)
+        .collect::<Vec<_>>();
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "uci apply would reload {}; list them in allowReload to accept the disruption",
+        blocked.join(", ")
+    );
+}
+
 async fn apply_and_verify(
     input: &Input,
     configs: &[Config],
@@ -983,6 +1157,10 @@ async fn apply_and_verify(
     loop {
         let remaining = match build_plans(input, configs).await {
             Ok(remaining) => remaining,
+            Err(_) if Instant::now() < deadline => {
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             Err(error) => return Err(error).wrap_err("reconnecting after OpenWrt apply"),
         };
         if remaining.is_empty() {
@@ -1004,13 +1182,14 @@ async fn apply_and_verify(
 }
 
 /// Renders the exact remote script: lock header, staged file writes with
-/// backups, one ubus call per staged operation, single rollback-armed apply.
-/// Pure — golden-tested.
+/// backups, one ubus call per staged operation, then either a rollback-armed
+/// apply or a commit that reloads nothing. Pure — golden-tested.
 fn render_script(
     plans: &[Plan],
     files: &[FilePlan],
     session: &str,
     rollback_timeout: u64,
+    commit_only: bool,
 ) -> String {
     // OpenWrt's flock is BusyBox: no -w/-t timeout option. Poll -n against a
     // shell-computed deadline instead.
@@ -1032,20 +1211,42 @@ fn render_script(
             commands.extend(render_file_stage(file, slot, session));
         }
     }
+    if commit_only && !plans.is_empty() {
+        commands.extend(render_uci_backup(plans, session));
+    }
     for plan in plans {
         commands.extend(render_plan(plan, session));
     }
-    commands.push(op_marker(&format!(
-        "uci apply (rollback armed {rollback_timeout}s)"
-    )));
-    commands.push(ubus_command(
-        "apply",
-        &serde_json::json!({
-            "ubus_rpc_session": session,
-            "rollback": true,
-            "timeout": rollback_timeout,
-        }),
-    ));
+    if commit_only {
+        let configs = changed_configs(plans);
+        if !configs.is_empty() {
+            commands.push(op_marker(&format!(
+                "uci commit (no reload): {}",
+                configs.iter().copied().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        for config in configs {
+            commands.push(ubus_command(
+                "commit",
+                &serde_json::json!({
+                    "ubus_rpc_session": session,
+                    "config": config,
+                }),
+            ));
+        }
+    } else {
+        commands.push(op_marker(&format!(
+            "uci apply (rollback armed {rollback_timeout}s)"
+        )));
+        commands.push(ubus_command(
+            "apply",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "rollback": true,
+                "timeout": rollback_timeout,
+            }),
+        ));
+    }
     commands.join("\n") + "\n"
 }
 
@@ -1155,7 +1356,13 @@ async fn stage_and_apply(
     files: &[FilePlan],
     session: &str,
 ) -> Result<()> {
-    let script = render_script(plans, files, session, input.rollback_timeout);
+    let script = render_script(
+        plans,
+        files,
+        session,
+        input.rollback_timeout,
+        input.commit_only,
+    );
     run_ssh_script(input, &script).await
 }
 
@@ -1579,6 +1786,8 @@ mod tests {
             reload_services: Vec::new(),
             prune_orphans: false,
             files: Vec::new(),
+            allow_reload: Vec::new(),
+            commit_only: false,
         };
         let merged = merge_configs(&input, None).unwrap();
         assert_eq!(merged[0].sections[0].options["value"], "new");
@@ -1636,7 +1845,7 @@ mod tests {
             deletes: vec!["cruft".into()],
             values: BTreeMap::from([("limit".into(), Value::String("150".into()))]),
         };
-        let script = render_script(&[rename, set_delete], &[], "sess42", 60);
+        let script = render_script(&[rename, set_delete], &[], "sess42", 60, false);
         let expected = "\
 exec 9>/tmp/nixops4-openwrt.lock
 lock_deadline=$(( $(date +%s) + 60 ))
@@ -1730,6 +1939,8 @@ ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"se
             }],
             "rollbackTimeout": 60,
             "reloadServices": [],
+            "allowReload": [],
+            "commitOnly": false,
             "pruneOrphans": false
         });
         let parsed: Input = serde_json::from_value(full).expect("schema inputs must parse");
@@ -1786,6 +1997,8 @@ ubus call uci apply '{\"rollback\":true,\"timeout\":60,\"ubus_rpc_session\":\"se
                 content: None,
                 mode: Some("600".into()),
             }],
+            allow_reload: Vec::new(),
+            commit_only: false,
             secret_file: None,
             secret_flake: None,
             secret_identity_files: Vec::new(),
@@ -1882,5 +2095,91 @@ rm -rf '/tmp/nixops4-openwrt-files.sess42'
             values: BTreeMap::from([("nixops4_id".into(), Value::String("lan_bridge".into()))]),
         };
         assert_eq!(plan.summary(), ["set network.cfg123.nixops4_id"]);
+    }
+    #[test]
+    fn reload_triggers_map_services_to_configs() {
+        let stdout = "network\tprocd_add_reload_trigger network wireless\n\
+                      dnsmasq\tprocd_add_reload_trigger \"dhcp\" \"system\"\n";
+        let targets = parse_reload_triggers(stdout);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].service, "dnsmasq");
+        assert_eq!(targets[0].configs, ["dhcp", "system"]);
+        assert_eq!(targets[1].summary(), "reload network (network, wireless)");
+    }
+
+    #[test]
+    fn blocked_reloads_name_each_service() {
+        let mut input = Input {
+            host: "router".into(),
+            user: "root".into(),
+            port: 22,
+            identity_file: None,
+            dry_run: true,
+            configs: Vec::new(),
+            secret_file: None,
+            secret_flake: None,
+            secret_identity_files: Vec::new(),
+            rollback_timeout: 60,
+            reload_services: Vec::new(),
+            prune_orphans: false,
+            files: Vec::new(),
+            allow_reload: vec!["network".into()],
+            commit_only: false,
+        };
+        let targets = vec![
+            ReloadTarget {
+                service: "network".into(),
+                configs: vec!["network".into(), "wireless".into()],
+            },
+            ReloadTarget {
+                service: "wpad".into(),
+                configs: vec!["wireless".into()],
+            },
+        ];
+        let error = enforce_reloads(&input, &targets).unwrap_err().to_string();
+        assert!(error.contains("reload wpad (wireless)"));
+        assert!(!error.contains("reload network"));
+        input.allow_reload.push("wpad".into());
+        assert!(enforce_reloads(&input, &targets).is_ok());
+    }
+    #[test]
+    fn commit_script_writes_without_reload() {
+        let plan = Plan {
+            config: "dhcp".into(),
+            id: "lan".into(),
+            section_type: "dhcp".into(),
+            target: Some("lan".into()),
+            create_name: None,
+            rename_from: None,
+            remove_section: false,
+            deletes: Vec::new(),
+            values: BTreeMap::from([("limit".into(), Value::String("150".into()))]),
+        };
+        let script = render_script(&[plan], &[], "sess42", 60, true);
+        assert!(script.contains("cp -p '/etc/config/dhcp' '/tmp/nixops4-openwrt-uci.sess42/dhcp'"));
+        assert!(script.contains("uci commit (no reload): dhcp"));
+        assert!(script.contains("ubus call uci commit"));
+        assert!(!script.contains("ubus call uci apply"));
+    }
+
+    #[test]
+    fn golden_uci_restore_script_copies_backups() {
+        let plan = Plan {
+            config: "network".into(),
+            id: "lan".into(),
+            section_type: "interface".into(),
+            target: Some("lan".into()),
+            create_name: None,
+            rename_from: None,
+            remove_section: false,
+            deletes: Vec::new(),
+            values: BTreeMap::from([("proto".into(), Value::String("static".into()))]),
+        };
+        let expected = "\
+echo 'nixops4-op: restore 1 config(s) from backup' >&2
+if [ -f '/tmp/nixops4-openwrt-uci.sess42/network' ]; then cp -p '/tmp/nixops4-openwrt-uci.sess42/network' '/etc/config/network'; fi
+rm -rf '/tmp/nixops4-openwrt-uci.sess42'
+";
+        assert_eq!(render_uci_restore(&[plan], "sess42"), expected);
     }
 }

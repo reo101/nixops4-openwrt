@@ -22,9 +22,18 @@ in
       requireState = false;
       inputs.options = {
         host = mkOption { type = types.str; };
-        user = mkOption { type = types.str; default = "root"; };
-        port = mkOption { type = types.port; default = 22; };
-        identityFile = mkOption { type = types.nullOr types.str; default = null; };
+        user = mkOption {
+          type = types.str;
+          default = "root";
+        };
+        port = mkOption {
+          type = types.port;
+          default = 22;
+        };
+        identityFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+        };
         dryRun = mkOption {
           type = types.bool;
           default = true;
@@ -35,14 +44,23 @@ in
             Set to false to opt in to mutation.
           '';
         };
-        secretFile = mkOption { type = types.nullOr types.str; default = null; };
+        secretFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+        };
         secretFlake = mkOption {
           type = types.nullOr types.str;
           default = null;
           description = "Flake path — when set, the decrypted document is called with the full flake outputs.";
         };
-        secretIdentityFiles = mkOption { type = types.listOf types.str; default = [ ]; };
-        rollbackTimeout = mkOption { type = types.ints.positive; default = 60; };
+        secretIdentityFiles = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+        };
+        rollbackTimeout = mkOption {
+          type = types.ints.positive;
+          default = 60;
+        };
         reloadServices = mkOption {
           type = types.listOf types.str;
           default = [ ];
@@ -56,8 +74,31 @@ in
             id is no longer declared. Stock/unmarked sections are never touched.
           '';
         };
-          files = mkOption {
-            type = types.listOf (types.submodule {
+        allowReload = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            Services that `uci apply` may reload implicitly. A reload can drop
+            SSH: `network` restarts the bridge and `wpad` restarts the radios.
+            The apply refuses to mutate until every service that would reload
+            is listed here.
+          '';
+        };
+        commitOnly = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Write UCI config without reloading services. `uci apply` reloads
+            every service that names a changed config in
+            `procd_add_reload_trigger`, which restarts the bridge and the
+            radios. Commit-only writes the files, keeps services running and
+            restores the previous config files if the change fails. Use
+            `reloadServices` to restart chosen services after the commit.
+          '';
+        };
+        files = mkOption {
+          type = types.listOf (
+            types.submodule {
               options = {
                 path = mkOption {
                   type = types.strMatching "/[^[:space:]]+";
@@ -88,29 +129,48 @@ in
           '';
         };
         configs = mkOption {
-          type = types.listOf (types.submodule {
-            options = {
-              name = mkOption { type = types.str; };
-              sections = mkOption {
-                type = types.listOf (types.submodule {
-                  options = {
-                    id = mkOption { type = types.str; };
-                    sectionType = mkOption { type = types.str; };
-                    name = mkOption { type = types.nullOr types.str; default = null; };
-                    match = mkOption { type = types.attrsOf types.str; default = { }; };
-                    authoritative = mkOption { type = types.bool; default = true; };
-                    weight = mkOption {
-                      type = types.int;
-                      default = 0;
-                      description = "Position for anonymous sections whose on-router order matters; equal weights keep declaration order.";
-                    };
-                    options = mkOption { type = types.attrsOf types.str; default = { }; };
-                    lists = mkOption { type = types.attrsOf (types.listOf types.str); default = { }; };
-                  };
-                });
+          type = types.listOf (
+            types.submodule {
+              options = {
+                name = mkOption { type = types.str; };
+                sections = mkOption {
+                  type = types.listOf (
+                    types.submodule {
+                      options = {
+                        id = mkOption { type = types.str; };
+                        sectionType = mkOption { type = types.str; };
+                        name = mkOption {
+                          type = types.nullOr types.str;
+                          default = null;
+                        };
+                        match = mkOption {
+                          type = types.attrsOf types.str;
+                          default = { };
+                        };
+                        authoritative = mkOption {
+                          type = types.bool;
+                          default = true;
+                        };
+                        weight = mkOption {
+                          type = types.int;
+                          default = 0;
+                          description = "Position for anonymous sections whose on-router order matters; equal weights keep declaration order.";
+                        };
+                        options = mkOption {
+                          type = types.attrsOf types.str;
+                          default = { };
+                        };
+                        lists = mkOption {
+                          type = types.attrsOf (types.listOf types.str);
+                          default = { };
+                        };
+                      };
+                    }
+                  );
+                };
               };
-            };
-          });
+            }
+          );
           default = [ ];
         };
       };
