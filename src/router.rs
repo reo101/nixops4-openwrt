@@ -202,7 +202,11 @@ impl Plan {
                 .map(|key| format!("set {label}.{key}")),
         );
         if changes.is_empty() {
-            changes.push(format!("set {label}.nixops4_id"));
+            if self.deletes.iter().any(|key| key == "nixops4_id") {
+                changes.push(format!("clear {label}.nixops4_id"));
+            } else {
+                changes.push(format!("set {label}.nixops4_id"));
+            }
         }
         changes
     }
@@ -922,6 +926,11 @@ fn plan_section(config: &str, section: &Section, live: &LiveConfig) -> Result<Pl
     }
     deletes.sort();
     deletes.dedup();
+    // A named section needs no adoption marker. Drop a marker left by an
+    // earlier anonymous apply: fw4 warns about unknown options.
+    if section.name.is_some() && current.is_some_and(|values| values.contains_key("nixops4_id")) {
+        deletes.push("nixops4_id".into());
+    }
 
     let mut values = BTreeMap::new();
     for (key, value) in &section.options {
@@ -1269,24 +1278,7 @@ fn render_plan(plan: &Plan, session: &str) -> Vec<String> {
         ));
         return commands;
     }
-    if let Some(source) = &plan.rename_from {
-        let target = plan.create_name.as_deref().unwrap_or_default();
-        commands.push(op_marker(&format!(
-            "rename {}.{} -> {target}",
-            plan.config, source
-        )));
-        commands.push(ubus_command(
-            "rename",
-            &serde_json::json!({
-                "ubus_rpc_session": session,
-                "config": plan.config,
-                "section": source,
-                "name": target,
-            }),
-        ));
-        return commands;
-    }
-    if plan.target.is_none() {
+    if plan.target.is_none() && plan.rename_from.is_none() {
         commands.push(op_marker(&format!(
             "create {}.@{}[id={}]{}",
             plan.config,
@@ -1308,7 +1300,25 @@ fn render_plan(plan: &Plan, session: &str) -> Vec<String> {
         commands.push(ubus_command("add", &request));
         return commands;
     }
-    let target = plan.target.as_deref().unwrap_or_default();
+    let target = if let Some(source) = &plan.rename_from {
+        let target = plan.create_name.clone().unwrap_or_default();
+        commands.push(op_marker(&format!(
+            "rename {}.{} -> {target}",
+            plan.config, source
+        )));
+        commands.push(ubus_command(
+            "rename",
+            &serde_json::json!({
+                "ubus_rpc_session": session,
+                "config": plan.config,
+                "section": source,
+                "name": target,
+            }),
+        ));
+        target
+    } else {
+        plan.target.clone().unwrap_or_default()
+    };
     if !plan.deletes.is_empty() {
         commands.push(op_marker(&format!(
             "delete [{}] from {}.{}",
@@ -1832,7 +1842,7 @@ mod tests {
             rename_from: Some("cfg123".into()),
             remove_section: false,
             deletes: vec![],
-            values: BTreeMap::from([("nixops4_id".into(), Value::String("host_alpha".into()))]),
+            values: BTreeMap::new(),
         };
         let set_delete = Plan {
             config: "dhcp".into(),
@@ -2181,5 +2191,40 @@ if [ -f '/tmp/nixops4-openwrt-uci.sess42/network' ]; then cp -p '/tmp/nixops4-op
 rm -rf '/tmp/nixops4-openwrt-uci.sess42'
 ";
         assert_eq!(render_uci_restore(&[plan], "sess42"), expected);
+    }
+    #[test]
+    fn named_section_drops_adoption_marker() {
+        let mut desired = section("wan_zone", Some("wan"));
+        desired.options.clear();
+        let live = LiveConfig {
+            values: BTreeMap::from([(
+                "wan".into(),
+                BTreeMap::from([
+                    (".type".into(), Value::String("demo".into())),
+                    ("nixops4_id".into(), Value::String("wan_zone".into())),
+                ]),
+            )]),
+        };
+        let plan = plan_section("firewall", &desired, &live).unwrap();
+        assert_eq!(plan.deletes, ["nixops4_id"]);
+        assert_eq!(plan.summary(), ["clear firewall.wan.nixops4_id"]);
+    }
+    #[test]
+    fn rename_plan_stages_follow_up_ops() {
+        let plan = Plan {
+            config: "firewall".into(),
+            id: "wan_zone".into(),
+            section_type: "zone".into(),
+            target: None,
+            create_name: Some("wan".into()),
+            rename_from: Some("cfg1".into()),
+            remove_section: false,
+            deletes: vec!["nixops4_id".into()],
+            values: BTreeMap::new(),
+        };
+        let script = render_plan(&plan, "sess42").join("\n");
+        assert!(script.contains("rename firewall.cfg1 -> wan"));
+        assert!(script.contains("\"section\":\"wan\""));
+        assert!(script.contains("\"options\":[\"nixops4_id\"]"));
     }
 }
