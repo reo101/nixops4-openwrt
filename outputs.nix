@@ -101,11 +101,13 @@ inputs.flake-parts.lib.mkFlake { inherit inputs; } (
               --replace @curses@ ${pkgs.pinentry-curses}
             chmod +x $out/bin/pinentry
             wrapProgram $out/bin/nixops4-openwrt \
-              --prefix PATH : "$out/bin:${lib.makeBinPath [
-                pkgs.age-plugin-yubikey
-                pkgs.openssh
-                pkgs.rage
-              ]}" \
+              --prefix PATH : "$out/bin:${
+                lib.makeBinPath [
+                  pkgs.age-plugin-yubikey
+                  pkgs.openssh
+                  pkgs.rage
+                ]
+              }" \
               --set NIXOPS4_NIX_BIN ${pkgs.nix}/bin/nix
           '';
         };

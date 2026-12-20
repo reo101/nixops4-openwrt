@@ -38,7 +38,12 @@
               sectionType = "device";
               match.name = "br-lan";
               authoritative = false;
-              lists.ports = [ "lan1" "lan2" "lan3" "lan4" ];
+              lists.ports = [
+                "lan1"
+                "lan2"
+                "lan3"
+                "lan4"
+              ];
             }
             {
               id = "lan";
