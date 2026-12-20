@@ -120,10 +120,68 @@ inputs.flake-parts.lib.mkFlake { inherit inputs; } (
             inputs'.nixops4.packages.default
           ];
         };
+        checks.router-modules =
+          let
+            evaluated = config.flake.lib.routerModules.eval {
+              modules = [
+                (
+                  { ... }:
+                  {
+                    connection.host = "192.168.1.1";
+                    apply.dryRun = true;
+                    uci.configs.network.lan = {
+                      sectionType = "interface";
+                      name = "lan";
+                      options = {
+                        device = "br-lan";
+                        proto = "static";
+                        ipaddr = "192.168.1.1";
+                      };
+                    };
+                    firewall.zones.iot.network = [ "iot" ];
+                    firewall.forwardings.lan_iot = {
+                      src = "lan";
+                      dest = "iot";
+                    };
+                    firewall.rules.iot_dhcp = {
+                      display = "Allow-IoT-DHCP";
+                      src = "iot";
+                      proto = [ "udp" ];
+                      destPort = 67;
+                    };
+                    firewall.redirects.jeeves_ssh = {
+                      display = "jeeves ssh";
+                      destIp = "192.168.1.210";
+                      srcDport = 22;
+                      destPort = 22;
+                      match = true;
+                    };
+                    files."/etc/hostapd/default_radio0.psk".mode = "600";
+                  }
+                )
+              ];
+            };
+            rendered = evaluated.config.nixops4Inputs;
+            cfgNames = builtins.sort builtins.lessThan (map (c: c.name) rendered.configs);
+          in
+          assert
+            cfgNames == [
+              "firewall"
+              "network"
+            ];
+          assert (builtins.head rendered.files).path == "/etc/hostapd/default_radio0.psk";
+          pkgs.runCommand "router-modules-check" { } ''
+            echo '${builtins.toJSON rendered}' > $out
+          '';
       };
 
     flake.modules.nixops4Provider.openwrt = flake-parts-lib.importApply ./nix/provider.nix {
       inherit withSystem;
+    };
+
+    flake.lib.routerModules = import ./nix/router-modules { defaultLib = lib; };
+    flake.modules.openwrtRouter = {
+      inherit (config.flake.lib.routerModules) core firewall default;
     };
   }
 )
